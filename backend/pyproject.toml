@@ -1,0 +1,36 @@
+[project]
+name = "opv-ai-connect-backend"
+version = "0.1.0"
+requires-python = ">=3.13,<3.14"
+dependencies = [
+  "fastapi<1", "uvicorn<1", "pydantic>=2,<3",
+  "pydantic-settings>=2,<3", "python-dotenv<2", "pymongo>=4.13,<5",
+  "PyJWT>=2.10,<3", "cryptography>=44,<47",
+  "phonenumbers>=9,<10", "pycountry>=24,<25", "user-agents>=2.2,<3",
+  "pypdf>=5,<7",
+]
+
+[project.optional-dependencies]
+dev = ["pytest<10", "pytest-asyncio<2", "httpx<1", "ruff<1", "mypy<3"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "strict"
+asyncio_default_fixture_loop_scope = "function"
+markers = [
+  "atlas_smoke: opt-in live MongoDB Atlas connectivity test",
+  "atlas_crud: opt-in live CRUD test on the development database",
+  "local_rs: opt-in disposable local MongoDB replica-set integration test",
+]
+
+[tool.ruff]
+target-version = "py313"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]
+
+[tool.mypy]
+python_version = "3.13"
+strict = true
+files = ["app", "tests", "scripts"]
+plugins = ["pydantic.mypy"]

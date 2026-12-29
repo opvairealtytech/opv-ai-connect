@@ -1,0 +1,102 @@
+name: Backend checks
+on:
+  pull_request:
+  push:
+    branches: [main, develop, 'feature/**', 'fix/**']
+permissions:
+  contents: read
+jobs:
+  checks:
+    env:
+      OPV_RUN_LOCAL_RS_TEST: "false"
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7.1.0
+        with:
+          python-version: '3.13'
+      - name: Create Python 3.13 environment
+        run: |
+          python -m venv .venv
+          python -c "from pathlib import Path; import os; print(Path('.venv').absolute() / ('Scripts' if os.name == 'nt' else 'bin'))" >> "$GITHUB_PATH"
+      - name: Verify interpreter and install locked dependencies
+        run: |
+          python - <<'PY'
+          import sys
+          from pathlib import Path
+
+          print(sys.executable, sys.version)
+          if sys.version_info[:2] != (3, 13) or not Path(sys.prefix).samefile(".venv"):
+              raise SystemExit("Expected Python 3.13 in the workspace .venv")
+          PY
+          python -m pip install --only-binary=:all: -r requirements.lock
+      - name: Check dependencies and imports
+        run: |
+          python -m pip check
+          python scripts/lock.py
+          python - <<'PY'
+          import fastapi
+          import fastapi.responses
+          import fastapi.testclient
+          import pydantic_settings
+
+          for module in (fastapi, pydantic_settings):
+              print(module.__name__, module.__version__, module.__file__)
+          PY
+      - run: python -m ruff check .
+      - run: python -m ruff format --check .
+      - run: python -m mypy --python-executable "$(python -c 'import sys; print(sys.executable)')"
+      - run: python -m pytest
+
+  replica-set:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      OPV_RUN_LOCAL_RS_TEST: "true"
+      OPV_LOCAL_RS_URI: "mongodb://127.0.0.1:27017/?replicaSet=rs0&directConnection=true"
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7.1.0
+        with:
+          python-version: '3.13'
+      - name: Install locked dependencies
+        run: |
+          python -m venv .venv
+          .venv/bin/python -m pip install --only-binary=:all: -r requirements.lock
+      - name: Start disposable loopback rs0
+        run: |
+          docker compose -f docker-compose.local-rs.yml up -d --wait --wait-timeout 120
+          .venv/bin/python - <<'PY'
+          from pymongo import MongoClient
+          from app.core.v8_target import LOCAL_URI
+
+          with MongoClient(LOCAL_URI, serverSelectionTimeoutMS=60000) as client:
+              hello = client.admin.command("hello")
+              if hello.get("setName") != "rs0" or not hello.get("isWritablePrimary"):
+                  raise SystemExit("Expected a writable loopback rs0 primary")
+          PY
+      - name: Run all replica-set tests and reject unexpected skips
+        run: |
+          .venv/bin/python -m pytest -m local_rs -rs --junitxml="$RUNNER_TEMP/rs.xml"
+          .venv/bin/python - "$RUNNER_TEMP/rs.xml" <<'PY'
+          import sys
+          import xml.etree.ElementTree as ET
+
+          cases = ET.parse(sys.argv[1]).findall(".//testcase")
+          if not cases or any(case.find("skipped") is not None for case in cases):
+              raise SystemExit("Expected all selected replica-set tests to execute")
+          PY
+      - name: Remove disposable replica set
+        if: always()
+        run: docker compose -f docker-compose.local-rs.yml down --volumes

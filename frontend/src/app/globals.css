@@ -1,0 +1,330 @@
+@import "tailwindcss";
+@import "../styles/tokens.css";
+
+:root {
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  background: var(--background-page);
+  color: var(--text-primary);
+  font-family: var(--font-body);
+  font-size: 1rem;
+  line-height: 1.6;
+  -webkit-font-smoothing: antialiased;
+}
+
+h1,
+h2,
+h3,
+h4,
+h5,
+h6 {
+  margin: 0;
+  font-family: var(--font-heading);
+  line-height: 1.12;
+  letter-spacing: -0.02em;
+}
+
+p {
+  margin: 0;
+}
+
+:focus-visible {
+  outline: 2px solid var(--background-page);
+  outline-offset: 2px;
+  box-shadow: 0 0 0 5px var(--interactive-focus);
+}
+
+@layer components {
+  .layout-container {
+    width: min(
+      calc(100% - 2 * var(--layout-gutter)),
+      var(--container-width, var(--layout-container-content))
+    );
+    margin-inline: auto;
+  }
+
+  .layout-container--narrow {
+    --container-width: 48rem;
+  }
+
+  .layout-container--wide {
+    --container-width: var(--layout-container-wide);
+  }
+
+  .section {
+    padding-block: var(--section-space-y);
+  }
+
+  .section--compact {
+    padding-block: var(--section-space-compact);
+  }
+
+  .section--none {
+    padding-block: 0;
+  }
+
+  .section-heading {
+    display: grid;
+    gap: 1rem;
+    max-width: 48rem;
+  }
+
+  .section-heading--center {
+    margin-inline: auto;
+    text-align: center;
+  }
+
+  .section-heading__eyebrow {
+    color: var(--brand-primary-dark);
+    font-size: 0.75rem;
+    font-weight: 700;
+    letter-spacing: 0.12em;
+    line-height: 1.4;
+    text-transform: uppercase;
+  }
+
+  .section-heading__title {
+    font-size: clamp(2rem, 4vw, 3.5rem);
+    font-weight: 700;
+  }
+
+  .section-heading__description {
+    max-width: 42rem;
+    color: var(--text-secondary);
+    font-size: clamp(1rem, 1.4vw, 1.125rem);
+    line-height: 1.7;
+  }
+
+  .type-display {
+    font-size: var(--type-display);
+  }
+
+  .type-h1 {
+    font-size: var(--type-h1);
+  }
+
+  .type-h2 {
+    font-size: var(--type-h2);
+  }
+
+  .type-h3 {
+    font-size: var(--type-h3);
+  }
+
+  .type-h4 {
+    font-size: var(--type-h4);
+  }
+
+  .type-h5 {
+    font-size: var(--type-h5);
+  }
+
+  .type-h6 {
+    font-size: var(--type-h6);
+  }
+
+  .type-body-large {
+    font-size: var(--type-body-large);
+  }
+
+  .type-body-standard {
+    font-size: var(--type-body-standard);
+  }
+
+  .type-small {
+    font-size: var(--type-small);
+  }
+
+  .type-caption {
+    font-size: var(--type-caption);
+  }
+
+  .section-heading--center .section-heading__description {
+    margin-inline: auto;
+  }
+
+  .ui-button {
+    display: inline-flex;
+    min-height: 2.75rem;
+    align-items: center;
+    justify-content: center;
+    gap: 0.55rem;
+    border: 1px solid transparent;
+    border-radius: var(--radius-control);
+    padding: 0.65rem 1rem;
+    font: inherit;
+    font-size: 0.9375rem;
+    font-weight: 650;
+    line-height: 1.2;
+    text-decoration: none;
+    cursor: pointer;
+    transition:
+      background-color var(--duration-standard) var(--ease-standard),
+      border-color var(--duration-standard) var(--ease-standard),
+      box-shadow var(--duration-standard) var(--ease-standard),
+      color var(--duration-standard) var(--ease-standard),
+      transform var(--duration-fast) var(--ease-standard);
+  }
+
+  .ui-button:not(:disabled, [aria-disabled="true"]):hover {
+    transform: translateY(-1px);
+  }
+
+  .ui-button:not(:disabled, [aria-disabled="true"]):active {
+    transform: translateY(0) scale(0.98);
+  }
+
+  .ui-button:disabled,
+  .ui-button[aria-disabled="true"] {
+    cursor: not-allowed;
+    opacity: 0.55;
+  }
+
+  .ui-button--primary {
+    background: var(--brand-primary);
+    color: var(--text-inverse);
+  }
+
+  .ui-button--primary:not(:disabled, [aria-disabled="true"]):hover {
+    background: var(--interactive-hover);
+  }
+
+  .ui-button--secondary {
+    background: var(--brand-lavender);
+    color: var(--brand-deep);
+  }
+
+  .ui-button--secondary:not(:disabled, [aria-disabled="true"]):hover {
+    background: #e4d7ff;
+  }
+
+  .ui-button--outline {
+    border-color: var(--border-strong);
+    background: transparent;
+    color: var(--text-primary);
+  }
+
+  .ui-button--outline:not(:disabled, [aria-disabled="true"]):hover {
+    border-color: var(--brand-primary);
+    background: var(--brand-lavender);
+  }
+
+  .ui-button--ghost {
+    background: transparent;
+    color: var(--brand-primary-dark);
+  }
+
+  .ui-button--ghost:not(:disabled, [aria-disabled="true"]):hover {
+    background: var(--brand-lavender);
+  }
+
+  .ui-button--dark {
+    background: var(--brand-deep);
+    color: var(--text-inverse);
+  }
+
+  .ui-button--dark:not(:disabled, [aria-disabled="true"]):hover {
+    background: var(--brand-dark-section);
+  }
+
+  .ui-button--sm {
+    min-height: 2.75rem;
+    padding: 0.55rem 0.8rem;
+    font-size: 0.875rem;
+  }
+
+  .ui-button--lg {
+    min-height: 3.25rem;
+    padding: 0.9rem 1.25rem;
+    font-size: 1rem;
+  }
+
+  .ui-button--icon {
+    width: 2.75rem;
+    padding: 0;
+  }
+
+  .ui-button--icon.ui-button--sm {
+    width: 2.75rem;
+  }
+
+  .ui-button--icon.ui-button--lg {
+    width: 3.25rem;
+  }
+
+  .ui-button__icon,
+  .ui-button__spinner {
+    display: inline-flex;
+    flex: 0 0 auto;
+  }
+
+  .ui-button__spinner {
+    animation: spin 900ms linear infinite;
+  }
+
+  .ui-badge {
+    display: inline-flex;
+    min-height: 1.75rem;
+    align-items: center;
+    gap: 0.4rem;
+    border-radius: var(--radius-pill);
+    padding: 0.25rem 0.7rem;
+    font-size: 0.8125rem;
+    font-weight: 650;
+    line-height: 1.2;
+  }
+
+  .ui-badge--neutral {
+    background: var(--background-muted);
+    color: var(--text-primary);
+  }
+
+  .ui-badge--brand {
+    background: var(--brand-lavender);
+    color: var(--brand-deep);
+  }
+
+  .ui-badge--success {
+    background: var(--state-success-surface);
+    color: var(--state-success);
+  }
+
+  .ui-badge--warning {
+    background: var(--state-warning-surface);
+    color: var(--state-warning);
+  }
+
+  .ui-badge--error {
+    background: var(--state-error-surface);
+    color: var(--state-error);
+  }
+}
+
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

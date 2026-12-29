@@ -1,0 +1,22 @@
+services:
+  mongo-local-rs:
+    image: mongo:8.0
+    container_name: opv-local-rs
+    command: ["--replSet", "rs0", "--bind_ip_all", "--port", "27017"]
+    ports:
+      - "127.0.0.1:27017:27017"
+    healthcheck:
+      test: >
+        mongosh --quiet --eval "
+          try {
+            rs.status().ok
+          } catch (e) {
+            rs.initiate({ _id: 'rs0', members: [{ _id: 0, host: '127.0.0.1:27017' }] }).ok
+          }
+        "
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 5s
+    tmpfs:
+      - /data/db
