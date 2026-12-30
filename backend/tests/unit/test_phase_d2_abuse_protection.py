@@ -164,18 +164,25 @@ async def test_sms_guard_country_allowlist_blocks_without_consuming_quota() -> N
     assert reason == "sms_country_blocked"
     # No quota counter rows were created for a country-blocked destination.
     assert database.store["auth_rate_limits"] == []
-
+    # Guernsey shares +44 with GB but must not inherit its permission.
+    assert not guard.is_country_allowed("+447911123456")
     assert await guard.consume_quota(
-        phone_number="+447911123456", user_id=ObjectId()
+        phone_number="+447400123456", user_id=ObjectId()
     ) == (True, None)
 
 
 @pytest.mark.asyncio
-async def test_otp_worker_suppresses_sms_when_quota_blocked(
+@pytest.mark.parametrize(
+    "case", ["blocked", "ambiguous", "superseded", "stale", "retryable", "accepted"]
+)
+async def test_otp_worker_sms_delivery(
     monkeypatch: pytest.MonkeyPatch,
+    case: str,
 ) -> None:
     database = _make_guard_db()
-    settings = _make_settings(auth_sms_allowed_countries=("GB",))
+    settings = _make_settings(
+        auth_sms_allowed_countries=("GB" if case == "blocked" else "US",)
+    )
     sms_provider = MockOtpProvider()
     guard = SmsDeliveryGuard(cast(Any, database), settings)
     worker = AuthOtpDeliveryWorker(
@@ -216,6 +223,7 @@ async def test_otp_worker_suppresses_sms_when_quota_blocked(
             purpose=OtpPurpose.LOGIN_PHONE.value,
             value=code,
         ),
+        delivery_attempts=1,
         request_id="req-sms-blocked",
         ip_hash="a" * 64,
         stage=OtpDeliveryStage.DELIVERY,
@@ -225,6 +233,7 @@ async def test_otp_worker_suppresses_sms_when_quota_blocked(
         created_at=now,
         updated_at=now,
         lease_token="lease",
+        lease_until=now + timedelta(seconds=60),
     )
     monkeypatch.setattr(worker._users, "get", AsyncMock(return_value=user))
     monkeypatch.setattr(worker, "_ensure_challenge", AsyncMock(return_value=True))
@@ -237,8 +246,40 @@ async def test_otp_worker_suppresses_sms_when_quota_blocked(
     invalidate = AsyncMock(return_value=True)
     monkeypatch.setattr(worker._challenges, "invalidate", invalidate)
 
+    send = AsyncMock(wraps=sms_provider.send)
+    if case == "ambiguous":
+        send.side_effect = TimeoutError()
+    sms_provider.failure = case == "retryable"
+    monkeypatch.setattr(sms_provider, "send", send)
+    monkeypatch.setattr(
+        worker._outbox, "authorize_send", AsyncMock(return_value=case != "stale")
+    )
+    retry = AsyncMock()
+    monkeypatch.setattr(worker._outbox, "retry", retry)
+    if case == "superseded":
+        monkeypatch.setattr(
+            worker, "_is_current_generation", AsyncMock(side_effect=[True, False])
+        )
     await worker._deliver(delivery)
-
+    assert send.await_count == int(case in {"accepted", "retryable", "ambiguous"})
+    assert retry.await_count == int(case == "retryable")
+    if case in {"stale", "retryable"}:
+        finish.assert_not_awaited()
+        invalidate.assert_not_awaited()
+        return
+    if case != "blocked":
+        finish.assert_awaited_once()
+        assert finish.await_args is not None
+        assert (
+            finish.await_args.kwargs["status"]
+            == {
+                "accepted": OtpDeliveryStatus.SENT,
+                "superseded": OtpDeliveryStatus.SUPPRESSED,
+                "ambiguous": OtpDeliveryStatus.FAILED,
+            }[case]
+        )
+        assert invalidate.await_count == int(case == "ambiguous")
+        return
     assert sms_provider.deliveries == []
     finish.assert_awaited_once()
     invalidate.assert_awaited_once()
@@ -287,6 +328,7 @@ async def test_notification_worker_defers_sms_when_global_quota_exhausted() -> N
         created_at=now,
         updated_at=now,
         lease_token="lease",
+        lease_until=now + timedelta(seconds=60),
     )
     defer = AsyncMock(return_value=True)
     repository = cast(
@@ -316,6 +358,10 @@ async def test_notification_worker_defers_sms_when_global_quota_exhausted() -> N
     assert await worker.process_once()
     assert provider.deliveries == []
     defer.assert_awaited_once()
+    assert defer.await_args is not None
+    assert defer.await_args.kwargs["available_at"] == now.replace(
+        minute=0, second=0, microsecond=0
+    ) + timedelta(hours=1)
     audit.append.assert_awaited_once()
     assert audit.append.await_args.kwargs["reason_code"] == "sms_circuit_breaker_open"
 

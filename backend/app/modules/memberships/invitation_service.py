@@ -133,12 +133,14 @@ async def create_invitation(
     token: str,
     delivery_id: str,
     now: datetime,
+    invitation_id: ObjectId | None = None,
 ) -> OrganizationInvitationDocument:
     async def apply(session: AsyncClientSession) -> OrganizationInvitationDocument:
         [digest] = await authority(
             database, session, organization_id, actor_user_id, "members.invite", role_id
         )
         invitation = OrganizationInvitationDocument(
+            id=invitation_id or ObjectId(),
             organization_id=organization_id,
             email=email,
             normalized_email=email.casefold(),

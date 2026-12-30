@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import re
 import secrets
 from collections.abc import AsyncIterator
 from datetime import timedelta
@@ -37,6 +38,7 @@ from app.db.migration_v7 import (
 )
 from app.db.migration_v8 import migrate_v8
 from app.db.tenant import OrganizationContext
+from app.integrations.otp.providers import MockOtpProvider
 from app.main import create_app
 from app.modules.auth.authorization import resolve_organization_principal
 from app.modules.auth.delivery_crypto import OtpDeliveryCipher
@@ -57,9 +59,11 @@ from app.modules.memberships.invitation_service import (
 from app.modules.memberships.invitation_worker import InvitationWorker
 from app.modules.memberships.invitations_models import InvitationStatus
 from app.modules.memberships.models import MembershipDocument, MembershipStatus
+from app.modules.notifications.email_templates import decode_email_payload
 from app.modules.notifications.models import NotificationChannel, NotificationStatus
 from app.modules.notifications.providers import MockNotificationProvider
 from app.modules.notifications.repository import NotificationRepository
+from app.modules.notifications.worker import NotificationWorker
 from app.modules.organizations.models import OrganizationDocument, OrganizationStatus
 from app.modules.organizations.schemas import OrganizationCreate
 from app.modules.organizations.service import initialize_organization
@@ -823,6 +827,33 @@ async def test_rs_contact_replacement_and_notification_atomicity(rs_db: Any) -> 
     assert updated_user is not None
     assert updated_user["normalized_email"] == "next@example.org"
     assert await rs_db["notification_outbox"].count_documents({}) == 2
+    notifications = [
+        document
+        async for document in rs_db["notification_outbox"].find(
+            {"contact_change_id": op_id, "channel": "email"}
+        )
+    ]
+    assert len(notifications) == 2
+    decoded_roles = set()
+    for notification in notifications:
+        stored = service._delivery_cipher.decrypt(
+            notification["encrypted_message"],
+            kind="identity",
+            challenge_id=notification["notification_id"],
+            channel="email",
+            purpose="security_notification_message",
+        )
+        decoded = decode_email_payload(
+            stored,
+            event="contact_change",
+            metadata_keys=frozenset({"recipient_role"}),
+        )
+        assert decoded is not None
+        email, metadata = decoded
+        assert email.subject == "Your email address was changed"
+        assert "next@example.org" not in email.text
+        decoded_roles.add(metadata["recipient_role"])
+    assert decoded_roles == {"old", "new"}
 
 
 @pytest.mark.asyncio
@@ -854,6 +885,18 @@ async def test_rs_session_refresh_concurrency_revokes_on_reuse(rs_db: Any) -> No
     doc = await rs_db["auth_sessions"].find_one({"_id": session.id})
     assert doc is not None
     assert doc["revoked_reason"] == "refresh_reuse"
+    assert await rs_db.notification_outbox.count_documents({"channel": "email"}) == 1
+    provider = MockNotificationProvider()
+    assert await _security_worker(service, provider).process_once()
+    assert provider.deliveries[0][1] == user.normalized_email
+    assert "repeated request" in provider.deliveries[0][2]
+    assert refresh_token not in str(provider.deliveries)
+    assert (
+        await rs_db.notification_outbox.count_documents(
+            {"status": "sent", "encrypted_message": "", "encrypted_recipient": ""}
+        )
+        == 1
+    )
 
 
 @pytest.mark.asyncio
@@ -1121,7 +1164,13 @@ async def team(rs_db: Any) -> AsyncIterator[Any]:
     provider = MockNotificationProvider()
     assert settings.auth_delivery_encryption_key
     cipher = OtpDeliveryCipher(settings.auth_delivery_encryption_key)
-    worker = InvitationWorker(rs_db, cipher, provider)
+    worker = InvitationWorker(
+        rs_db,
+        cipher,
+        provider,
+        frontend_origin=settings.cors_origins[0],
+        support_email=settings.transactional_support_email,
+    )
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=api, raise_app_exceptions=False),
         base_url="http://test",
@@ -1152,6 +1201,12 @@ async def test_invite_races_and_team_access(team: Any, rs_db: Any) -> None:
     assert (await client.post(url + "/resend")).status_code == 429
     assert await worker.process_once()
     payload = {"token": provider.deliveries[0][2].split("&token=")[-1]}
+    email = provider.email_payloads[0]
+    assert email.subject == "You're invited to join OPV AI Connect"
+    assert provider.deliveries[0][2] in email.text
+    assert "https://client.example.org/accept-invitation#" in email.html
+    assert "<img" not in email.html.lower()
+    assert "tracking" not in email.html.lower()
 
     async def accept() -> int:
         return int((await client.post(url + "/accept", json=payload)).status_code)
@@ -1198,7 +1253,14 @@ def _payload(cipher: OtpDeliveryCipher, job: Any) -> dict[str, str]:
         purpose="organization_invitation_message",
         challenge_id=job["delivery_id"],
     )
-    return {"token": message.split()[-1]}
+    decoded = decode_email_payload(
+        message,
+        event="organization_invitation",
+        metadata_keys=frozenset({"token", "link"}),
+    )
+    assert decoded is not None
+    _, metadata = decoded
+    return {"token": metadata["token"]}
 
 
 @pytest.mark.asyncio
@@ -1361,10 +1423,10 @@ async def test_invitation_worker_startup(
         mongodb_enabled=True,
         INVITATION_WORKER_MONGODB_URI=SecretStr(LOCAL_RS_URI),
     )
-    with pytest.raises(SystemExit):
-        await launcher.run_worker(
-            settings.model_copy(update={"environment": "development"})
-        )
+    await launcher.run_worker(
+        settings.model_copy(update={"environment": "development"}),
+        once=True,
+    )
     await launcher.run_worker(settings, once=True)
     assert connection.closed
 
@@ -1611,8 +1673,6 @@ async def test_g2_member_lifecycle(team: Any, rs_db: Any) -> None:
 async def test_g2_notification_attempt_budget(rs_db: Any) -> None:
     from unittest.mock import AsyncMock
 
-    from app.modules.notifications.worker import NotificationWorker
-
     repository = NotificationRepository(rs_db)
     cipher = OtpDeliveryCipher(SecretStr(Fernet.generate_key().decode()))
     key = "n" * 32
@@ -1721,3 +1781,1143 @@ async def test_g2_contact_http_continuation(
         assert (
             await client.get("https://api.example.org/api/v1/auth/me")
         ).status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_sms_reservation_rollback_and_otp_priority(rs_db: Any) -> None:
+    from app.modules.auth.sms_guard import QuotaBlocked
+
+    guard = SmsDeliveryGuard(
+        rs_db,
+        _local_settings(
+            auth_sms_hourly_destination_max=2, auth_sms_global_hourly_max=3
+        ),
+    )
+    first = "+447400123456"
+    second = "+447400123457"
+
+    async def notify(number: str) -> bool:
+        try:
+            await guard.reserve(
+                phone_number=number, user_id=ObjectId(), notification=True
+            )
+        except QuotaBlocked:
+            return False
+        return True
+
+    assert sum(await asyncio.gather(*(notify(first) for _ in range(6)))) == 1
+    assert await notify(second)
+    assert not await notify("+447400123458")
+    assert await guard.consume_quota(phone_number=first) == (True, None)
+    assert await guard.consume_quota(phone_number=second) == (
+        False,
+        "sms_circuit_breaker_open",
+    )
+    for scope in ("sms_global_daily", "sms_global_hourly"):
+        counter = await rs_db.auth_rate_limits.find_one({"scope": scope})
+        assert counter["count"] == 3
+
+
+@pytest.mark.asyncio
+async def test_sms_otp_lease_crash_and_cleanup(rs_db: Any) -> None:
+    from app.modules.auth.delivery_outbox import AuthOtpDeliveryOutboxRepository
+    from app.modules.auth.delivery_worker import AuthOtpDeliveryWorker
+    from app.modules.auth.models import OtpDeliveryErrorCode, OtpDeliveryStatus
+    from app.modules.auth.sms_guard import StaleReservation
+
+    settings = _local_settings()
+    guard = SmsDeliveryGuard(rs_db, settings)
+    repository = AuthOtpDeliveryOutboxRepository(rs_db)
+    jobs = rs_db.auth_otp_delivery_outbox
+    await repository.create_delivery(
+        challenge_id="x" * 32,
+        generation=1,
+        user_id=ObjectId(),
+        channel=OtpChannel.PHONE,
+        purpose=OtpPurpose.LOGIN_PHONE,
+        identity_digest="a" * 64,
+        otp_digest="b" * 64,
+        encrypted_code="ciphertext",
+        request_id="synthetic",
+        ip_hash="c" * 64,
+        expires_at=utc_now() + timedelta(minutes=5),
+    )
+    short = await repository.claim_next(lease_seconds=10)
+    assert short
+    assert await repository.begin_delivery_attempt(short, maximum_attempts=5) is None
+    await jobs.update_one(
+        {}, {"$set": {"lease_until": utc_now() - timedelta(seconds=1)}}
+    )
+    assert not await repository.finish(short, status=OtpDeliveryStatus.SENT)
+    assert not await repository.retry(
+        short,
+        available_at=utc_now(),
+        error_code=OtpDeliveryErrorCode.PROVIDER_UNAVAILABLE,
+    )
+    current = await repository.claim_next()
+    assert current
+    assert not await repository.finish(short, status=OtpDeliveryStatus.SENT)
+    attempts = await asyncio.gather(
+        *(
+            repository.begin_delivery_attempt(current, maximum_attempts=5)
+            for _ in range(2)
+        )
+    )
+    assert sum(item is not None for item in attempts) == 1
+    attempt = next(item for item in attempts if item)
+    with pytest.raises(StaleReservation):
+        await guard.reserve(
+            phone_number="+447400123456",
+            user_id=attempt.user_id,
+            authorize=lambda session: repository.authorize_send(short, session=session),
+        )
+    assert await rs_db.auth_rate_limits.count_documents({}) == 0
+    await guard.reserve(
+        phone_number="+447400123456",
+        user_id=attempt.user_id,
+        authorize=lambda session: repository.authorize_send(attempt, session=session),
+    )
+    assert not await repository.authorize_send(attempt)
+    # Simulate a process dying after the durable send fence, before acknowledgement.
+    await jobs.update_one(
+        {}, {"$set": {"lease_until": utc_now() - timedelta(seconds=1)}}
+    )
+    sms = MockOtpProvider()
+    worker = AuthOtpDeliveryWorker(
+        rs_db,
+        settings,
+        email_provider=None,
+        sms_provider=sms,
+        logger=logging.getLogger(__name__),
+    )
+    assert await worker.process_once()
+    assert not sms.deliveries
+    assert await jobs.find_one(
+        {
+            "status": "failed",
+            "encrypted_code": None,
+            "otp_digest": None,
+            "lease_token": None,
+        }
+    )
+
+
+@pytest.mark.asyncio
+async def test_sms_notification_lease_and_ambiguous_recovery(rs_db: Any) -> None:
+    from unittest.mock import AsyncMock
+
+    repository = NotificationRepository(rs_db)
+    jobs = rs_db.notification_outbox
+    await repository.enqueue(
+        contact_change_id="x" * 32,
+        user_id=ObjectId(),
+        channel=NotificationChannel.SMS,
+        encrypted_recipient="encrypted",
+        encrypted_message="encrypted",
+        expires_at=utc_now() + timedelta(hours=1),
+    )
+    first = await repository.claim_next(lease_seconds=5)
+    assert first and not await repository.reserve_attempt(first)
+    await jobs.update_one(
+        {}, {"$set": {"lease_until": utc_now() - timedelta(seconds=1)}}
+    )
+    assert not await repository.retry(first, available_at=utc_now())
+    assert not await repository.defer(first, available_at=utc_now())
+    assert not await repository.finish(first, status=NotificationStatus.SENT)
+    current = await repository.claim_next()
+    assert current
+    assert not await repository.reserve_attempt(first)
+    assert (
+        sum(
+            await asyncio.gather(
+                *(repository.reserve_attempt(current) for _ in range(2))
+            )
+        )
+        == 1
+    )
+    await jobs.update_one(
+        {}, {"$set": {"lease_until": utc_now() - timedelta(seconds=1)}}
+    )
+    provider = MockNotificationProvider()
+    worker = NotificationWorker(
+        repository,
+        OtpDeliveryCipher(SecretStr(Fernet.generate_key().decode())),
+        provider,
+        AsyncMock(),
+        sms_guard=SmsDeliveryGuard(rs_db, _local_settings()),
+    )
+    assert await worker.process_once()
+    assert not provider.deliveries
+    assert await jobs.find_one(
+        {
+            "status": "failed",
+            "encrypted_recipient": "",
+            "encrypted_message": "",
+            "attempts": 1,
+        }
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scenario", ["retry", "lost_lease", "expired", "rejected"])
+async def test_resend_otp_outbox(
+    rs_db: Any, scenario: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    import json
+    from unittest.mock import patch
+    from uuid import uuid4
+
+    from app.core.config import RESEND_ADDRESS, AuthWorkerSettings
+    from app.integrations.otp.factory import build_email_provider
+    from app.modules.auth.delivery_worker import AuthOtpDeliveryWorker
+    from app.modules.auth.schemas import LoginEmailOtpRequest
+
+    api = _local_settings(
+        auth_email_provider="resend",
+        auth_email_from=RESEND_ADDRESS,
+        auth_otp_ttl_seconds=187,
+    )
+    assert build_email_provider(api) is None
+    service = AuthService(
+        rs_db,
+        api,
+        email_provider=None,
+        sms_provider=None,
+        logger=logging.getLogger(__name__),
+    )
+    user, _, _ = await _seed_user_and_session(rs_db, service)
+    settings = AuthWorkerSettings(
+        _env_file=None,
+        **api.model_dump(exclude={"mongodb_uri"}),
+        resend_allowed_recipients=(user.normalized_email,),
+        resend_api_key=SecretStr("re_" + secrets.token_urlsafe(24)),
+    )
+    worker = AuthOtpDeliveryWorker(
+        rs_db,
+        settings,
+        email_provider=build_email_provider(settings),
+        sms_provider=None,
+        logger=logging.getLogger(__name__),
+    )
+    jobs = rs_db.auth_otp_delivery_outbox
+    with patch("app.integrations.resend.HTTPSConnection") as https:
+        conn = https.return_value
+        response = conn.getresponse.return_value.__enter__.return_value
+        response.status = 200
+        response.read.return_value = json.dumps({"id": str(uuid4())}).encode()
+        challenge = await service.request_login(
+            LoginEmailOtpRequest(email=user.normalized_email),
+            client_ip="127.0.0.1",
+            request_id="resend-local",
+        )
+        # Inspect the intermediate encrypted job without making a provider call.
+        claimed = await worker._outbox.claim_next()
+        assert claimed and await worker._process_claim(claimed)
+        https.assert_not_called()
+        doc = await jobs.find_one({"challenge_id": challenge})
+        assert doc["encrypted_code"] and doc["status"] == "pending_delivery"
+        code = service._delivery_cipher.decrypt(
+            doc["encrypted_code"],
+            kind="otp",
+            challenge_id=challenge,
+            channel="email",
+            purpose="login_email",
+        )
+        if scenario == "expired":
+            await jobs.update_one(
+                {}, {"$set": {"expires_at": utc_now() - timedelta(seconds=1)}}
+            )
+            assert not await worker.process_resend_once(challenge)
+            https.assert_not_called()
+            return
+        if scenario == "lost_lease":
+            claimed = await worker._outbox.claim_next()
+            assert claimed
+            await jobs.update_one({}, {"$set": {"lease_token": "reclaimed"}})
+            await worker._deliver(claimed)
+            https.assert_not_called()
+            assert await jobs.find_one(
+                {"status": "processing", "lease_token": "reclaimed"}
+            )
+            return
+        if scenario == "rejected":
+            response.status = 401
+            assert await worker.process_resend_once(challenge)
+            assert await jobs.find_one(
+                {
+                    "status": "failed",
+                    "encrypted_code": None,
+                    "last_error_code": "provider_not_configured",
+                }
+            )
+            assert not await worker.process_resend_once(challenge)
+            conn.request.assert_called_once()
+        else:
+            conn.getresponse.side_effect = [
+                TimeoutError(code),
+                conn.getresponse.return_value,
+            ]
+            assert await worker.process_resend_once(challenge)
+            assert await jobs.find_one(
+                {"status": "pending_delivery", "delivery_attempts": 1}
+            )
+            await jobs.update_one({}, {"$set": {"available_at": utc_now()}})
+            assert await worker.process_resend_once(challenge)
+            assert conn.request.call_count == 2
+            first, second = conn.request.call_args_list
+            assert first == second
+            message = json.loads(first.kwargs["body"])
+            assert code in message["text"]
+            assert (
+                doc["expires_at"].strftime("%Y-%m-%d %H:%M:%S UTC") in message["text"]
+            )
+            assert await jobs.find_one(
+                {
+                    "status": "sent",
+                    "delivered_at": None,
+                    "encrypted_code": None,
+                    "otp_digest": None,
+                    "delivery_attempts": 2,
+                }
+            )
+            assert await rs_db.auth_otp_active_challenges.find_one(
+                {"challenge_id": challenge, "consumed_at": None, "invalidated_at": None}
+            )
+        assert settings.resend_api_key
+        for value in (
+            code,
+            challenge,
+            user.normalized_email,
+            settings.resend_api_key.get_secret_value(),
+        ):
+            assert value not in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "accepted",
+        "timeout",
+        "server",
+        "rejected",
+        "throttled",
+        "lease",
+        "quota",
+        "country",
+    ],
+)
+async def test_twofactor_otp_outbox(
+    rs_db: Any, scenario: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    import json
+    from unittest.mock import patch
+    from uuid import uuid4
+
+    import phonenumbers
+
+    from app.core.config import AuthWorkerSettings
+    from app.integrations.otp.factory import build_sms_provider
+    from app.modules.auth.delivery_worker import AuthOtpDeliveryWorker
+    from app.modules.auth.schemas import LoginPhoneOtpRequest
+
+    api = _local_settings(
+        auth_sms_provider="2factor",
+        auth_sms_allowed_countries=("IN",),
+        auth_sms_hourly_destination_max=1 if scenario == "quota" else 5,
+    )
+    settings = AuthWorkerSettings(
+        _env_file=None,
+        **api.model_dump(exclude={"mongodb_uri"}),
+        twofactor_template_name="OPV_TEST_ONLY",
+        twofactor_test_key=SecretStr("offline_" + secrets.token_urlsafe(24)),
+    )
+    provider = build_sms_provider(settings)
+    assert provider is not None and settings.twofactor_test_key is not None
+    service = AuthService(
+        rs_db,
+        api,
+        email_provider=None,
+        sms_provider=provider,
+        logger=logging.getLogger(__name__),
+    )
+    user, _, _ = await _seed_user_and_session(rs_db, service)
+    example = phonenumbers.example_number_for_type(
+        "IN", phonenumbers.PhoneNumberType.MOBILE
+    )
+    assert example is not None
+    phone = phonenumbers.format_number(example, phonenumbers.PhoneNumberFormat.E164)
+    if scenario == "country":
+        assert user.phone_number
+        phone = user.phone_number
+    else:
+        await rs_db.users.update_one(
+            {"_id": user.id}, {"$set": {"phone_number": phone}}
+        )
+    worker = AuthOtpDeliveryWorker(
+        rs_db,
+        settings,
+        email_provider=None,
+        sms_provider=provider,
+        logger=logging.getLogger(__name__),
+    )
+    if scenario == "quota":
+        await SmsDeliveryGuard(rs_db, settings).reserve(
+            phone_number=phone, user_id=user.id
+        )
+    jobs = rs_db.auth_otp_delivery_outbox
+    with patch("app.integrations.otp.twofactor._OfflineHTTPSConnection") as https:
+        conn = https.return_value
+        response = conn.getresponse.return_value.__enter__.return_value
+        response.status = {"server": 503, "throttled": 429}.get(scenario, 200)
+        response.read.return_value = json.dumps(
+            {
+                "Status": "Error"
+                if scenario in ("rejected", "throttled")
+                else "Success",
+                "Details": str(uuid4()),
+            }
+        ).encode()
+        challenge = await service.request_login(
+            LoginPhoneOtpRequest(channel="phone", phone_number=phone),
+            client_ip="127.0.0.1",
+            request_id="local-sms",
+        )
+        assert await worker.process_once()
+        https.assert_not_called()
+        doc = await jobs.find_one({"challenge_id": challenge})
+        assert doc["status"] == "pending_delivery" and doc["encrypted_code"]
+        code = service._delivery_cipher.decrypt(
+            doc["encrypted_code"],
+            kind="otp",
+            challenge_id=challenge,
+            channel="phone",
+            purpose="login_phone",
+        )
+        assert doc["otp_digest"] == worker._otp_digest(challenge, user.id, code)
+        if scenario == "lease":
+            claimed = await worker._outbox.claim_next()
+            assert claimed
+            await jobs.update_one({}, {"$set": {"lease_token": "reclaimed"}})
+            await worker._deliver(claimed)
+            https.assert_not_called()
+            assert await jobs.find_one(
+                {"status": "processing", "lease_token": "reclaimed"}
+            )
+            assert not await rs_db.auth_rate_limits.find_one(
+                {"scope": "sms_global_hourly"}
+            )
+            return
+        if scenario == "timeout":
+            conn.getresponse.side_effect = TimeoutError(
+                phone, code, settings.twofactor_test_key.get_secret_value()
+            )
+        assert await worker.process_once()
+        if scenario in ("quota", "country"):
+            https.assert_not_called()
+            assert await jobs.find_one({"status": "suppressed", "encrypted_code": None})
+            counter = await rs_db.auth_rate_limits.find_one(
+                {"scope": "sms_global_hourly"}
+            )
+            assert (counter["count"] if counter else 0) == int(scenario == "quota")
+            return
+        conn.request.assert_called_once()
+        path = conn.request.call_args.args[1]
+        assert path == "/API/V1/OTP/SEND"
+        request = conn.request.call_args.kwargs
+        assert json.loads(request["body"]) == {
+            "to": phone,
+            "template_name": settings.twofactor_template_name,
+            "var1": code,
+        }
+        assert (
+            request["headers"]["X-API-Key"]
+            == settings.twofactor_test_key.get_secret_value()
+        )
+        if scenario == "throttled":
+            assert await jobs.find_one(
+                {"status": "pending_delivery", "delivery_attempts": 1}
+            )
+            await jobs.update_one({}, {"$set": {"available_at": utc_now()}})
+            response.status = 200
+            response.read.return_value = json.dumps(
+                {"Status": "Success", "Details": str(uuid4())}
+            ).encode()
+            assert await worker.process_once()
+            assert conn.request.call_count == 2
+            assert conn.request.call_args.args[1] == path
+            assert conn.request.call_args.kwargs == request
+        accepted = scenario in ("accepted", "throttled")
+        assert await jobs.find_one(
+            {
+                "status": "sent" if accepted else "failed",
+                "encrypted_code": None,
+                "otp_digest": None,
+                "delivered_at": None,
+            }
+        )
+        assert not await worker.process_once()
+        active = await rs_db.auth_otp_active_challenges.find_one(
+            {"challenge_id": challenge}
+        )
+        assert (active["invalidated_at"] is None) == accepted
+        assert active["consumed_at"] is None
+        for value in (
+            phone,
+            phone[1:],
+            code,
+            challenge,
+            path,
+            settings.twofactor_test_key.get_secret_value(),
+        ):
+            assert value not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_resend_claim_is_scoped_before_resolution(rs_db: Any) -> None:
+    import json
+    from unittest.mock import patch
+    from uuid import uuid4
+
+    from app.core.config import RESEND_ADDRESS, AuthWorkerSettings
+    from app.integrations.otp.factory import build_email_provider
+    from app.modules.auth.delivery_worker import AuthOtpDeliveryWorker
+    from app.modules.auth.schemas import LoginEmailOtpRequest, LoginPhoneOtpRequest
+
+    api = _local_settings(auth_email_provider="resend", auth_email_from=RESEND_ADDRESS)
+    service = AuthService(
+        rs_db,
+        api,
+        email_provider=None,
+        sms_provider=MockOtpProvider(),
+        logger=logging.getLogger(__name__),
+    )
+    user, _, principal = await _seed_user_and_session(rs_db, service)
+    assert user.phone_number
+    settings = AuthWorkerSettings(
+        _env_file=None,
+        **api.model_dump(exclude={"mongodb_uri"}),
+        resend_api_key=SecretStr("re_" + secrets.token_urlsafe(24)),
+        resend_allowed_recipients=(user.normalized_email,),
+    )
+    worker = AuthOtpDeliveryWorker(
+        rs_db,
+        settings,
+        email_provider=build_email_provider(settings),
+        sms_provider=None,
+        logger=logging.getLogger(__name__),
+    )
+    meta = {"client_ip": "127.0.0.1", "request_id": "scoped"}
+    other = await service.request_login(
+        LoginEmailOtpRequest(email="other@example.org"), **meta
+    )
+    phone = await service.request_login(
+        LoginPhoneOtpRequest(channel="phone", phone_number=user.phone_number), **meta
+    )
+    older = await service.request_step_up_otp(
+        principal=principal, channel=OtpChannel.EMAIL, **meta
+    )
+    jobs = rs_db.auth_otp_delivery_outbox
+    unrelated = {"challenge_id": {"$in": [other, phone, older]}}
+    before = await jobs.find(unrelated).sort("_id").to_list()
+    target = await service.request_login(
+        LoginEmailOtpRequest(email=user.normalized_email), **meta
+    )
+    with patch("app.integrations.resend.HTTPSConnection") as https:
+        conn = https.return_value
+        response = conn.getresponse.return_value.__enter__.return_value
+        response.status = 200
+        response.read.return_value = json.dumps({"id": str(uuid4())}).encode()
+        with pytest.raises(ValueError, match="selected"):
+            await worker.process_once()
+        assert not await worker.process_resend_once(other)
+        assert not await worker.process_resend_once(phone)
+        https.assert_not_called()
+        assert await worker.process_resend_once(target)
+        assert not await worker.process_resend_once(target)
+        conn.request.assert_called_once()
+        assert await jobs.find_one(
+            {"challenge_id": target, "status": "sent", "delivered_at": None}
+        )
+        assert (
+            len(before) == 3
+            and await jobs.find(unrelated).sort("_id").to_list() == before
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("provider_name", "outcome"),
+    [
+        ("2factor_live", "accepted"),
+        ("2factor_live", "ambiguous"),
+        ("2factor_custom_live", "accepted"),
+        ("2factor_custom_live", "ambiguous"),
+    ],
+)
+async def test_twofactor_live_is_one_shot_and_terminal(
+    rs_db: Any,
+    provider_name: str,
+    outcome: str,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import json
+    from unittest.mock import patch
+
+    import phonenumbers
+
+    from app.core.config import AuthWorkerSettings
+    from app.integrations.otp.factory import build_sms_provider
+    from app.modules.auth.delivery_worker import AuthOtpDeliveryWorker
+    from app.modules.auth.schemas import LoginPhoneOtpRequest
+
+    example = phonenumbers.example_number_for_type(
+        "IN", phonenumbers.PhoneNumberType.MOBILE
+    )
+    assert example is not None
+    phone = phonenumbers.format_number(example, phonenumbers.PhoneNumberFormat.E164)
+    api = _local_settings(
+        environment=(
+            "development" if provider_name == "2factor_custom_live" else "testing"
+        ),
+        auth_sms_provider=provider_name,
+        auth_sms_allowed_countries=("IN",),
+    )
+    service = AuthService(
+        rs_db,
+        api,
+        email_provider=None,
+        sms_provider=None,
+        logger=logging.getLogger(__name__),
+    )
+    user, _, _ = await _seed_user_and_session(rs_db, service)
+    await rs_db.users.update_one({"_id": user.id}, {"$set": {"phone_number": phone}})
+    settings = AuthWorkerSettings(
+        _env_file=None,
+        **api.model_dump(exclude={"mongodb_uri"}),
+        twofactor_template_name="OPV_PRORTAL",
+        twofactor_api_key=SecretStr("local_test_only_0123456789"),
+        twofactor_allowed_numbers=(phone,),
+        twofactor_live_enabled=True,
+        twofactor_account_compatibility_confirmed=True,
+        twofactor_template_approval_confirmed=True,
+    )
+    provider = build_sms_provider(settings)
+    assert provider is not None
+    worker = AuthOtpDeliveryWorker(
+        rs_db,
+        settings,
+        email_provider=None,
+        sms_provider=provider,
+        logger=logging.getLogger(__name__),
+    )
+    challenge = await service.request_login(
+        LoginPhoneOtpRequest(channel="phone", phone_number=phone),
+        client_ip="127.0.0.1",
+        request_id="local-twofactor-live",
+    )
+    jobs = rs_db.auth_otp_delivery_outbox
+    job = await jobs.find_one({"challenge_id": challenge})
+    assert job is not None and job["stage"] == "resolution"
+    transport_module = (
+        "app.integrations.otp.twofactor_custom_live"
+        if provider_name == "2factor_custom_live"
+        else "app.integrations.otp.twofactor_live"
+    )
+    with patch(f"{transport_module}.HTTPSConnection") as https:
+        connection = https.return_value
+        response = connection.getresponse.return_value.__enter__.return_value
+        response.status = 503 if outcome == "ambiguous" else 200
+        response.read.return_value = (
+            b'{"Status":"Success","Details":"fixture"}'
+            if provider_name == "2factor_custom_live"
+            else b'{"status":"sent","session_id":"fixture"}'
+        )
+
+        assert not await worker.process_twofactor_once("x" * 32)
+        https.assert_not_called()
+        assert await worker.process_twofactor_once(challenge)
+        assert not await worker.process_twofactor_once(challenge)
+        connection.request.assert_called_once()
+
+    expected_status = "sent" if outcome == "accepted" else "failed"
+    stored = await jobs.find_one({"challenge_id": challenge})
+    assert stored is not None
+    assert stored["status"] == expected_status
+    assert stored["delivery_attempts"] == 1
+    assert stored["encrypted_code"] is None
+    assert stored["otp_digest"] is None
+    assert stored["delivered_at"] is None
+    active = await rs_db.auth_otp_active_challenges.find_one(
+        {"challenge_id": challenge}
+    )
+    assert active is not None
+    assert (active["invalidated_at"] is None) == (outcome == "accepted")
+    assert await rs_db.auth_rate_limits.find_one({"scope": "sms_global_hourly"})
+    if provider_name == "2factor_custom_live":
+        method, request_target = connection.request.call_args.args[:2]
+        assert method == "GET"
+        assert request_target.startswith("/API/V1/local_test_only_0123456789/SMS/%2B91")
+        assert request_target.endswith("/OPV_PRORTAL")
+        code = request_target.split("/")[-2]
+    else:
+        body = json.loads(connection.request.call_args.kwargs["body"])
+        code = body["var1"]
+        assert body == {
+            "to": phone,
+            "template_name": "OPV_PRORTAL",
+            "var1": code,
+        }
+    assert re.fullmatch(r"[0-9]{6}", code)
+    assert active["otp_digest"] == worker._otp_digest(challenge, user.id, code)
+    for sensitive in (
+        phone[1:],
+        code,
+        challenge,
+        "local_test_only_0123456789",
+    ):
+        assert sensitive not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_combined_otp_pilot(rs_db: Any) -> None:
+    import json
+    from unittest.mock import patch
+    from uuid import uuid4
+
+    import phonenumbers
+
+    from app.core.config import RESEND_ADDRESS, AuthWorkerSettings
+    from app.integrations.otp.factory import build_email_provider, build_sms_provider
+    from app.modules.auth.delivery_worker import AuthOtpDeliveryWorker
+    from app.modules.auth.schemas import (
+        LoginEmailOtpRequest,
+        LoginPhoneOtpRequest,
+        RegistrationEmailOtpRequest,
+    )
+
+    example = phonenumbers.example_number_for_type(
+        "IN", phonenumbers.PhoneNumberType.MOBILE
+    )
+    assert example
+    phone = phonenumbers.format_number(example, phonenumbers.PhoneNumberFormat.E164)
+    email = "pilot@example.org"
+    api = _local_settings(
+        auth_email_provider="resend",
+        auth_email_from=RESEND_ADDRESS,
+        auth_sms_allowed_countries=("IN",),
+    )
+    common = api.model_dump(
+        exclude={"mongodb_uri", "auth_email_provider", "auth_sms_provider"}
+    )
+    mail = AuthWorkerSettings(
+        _env_file=None,
+        **common,
+        auth_email_provider="resend",
+        resend_allowed_recipients=(email,),
+        resend_api_key=SecretStr("re_" + secrets.token_urlsafe(24)),
+    )
+    sms = AuthWorkerSettings(
+        _env_file=None,
+        **common,
+        auth_sms_provider="2factor",
+        twofactor_template_name="CONNECT_FIXTURE",
+        twofactor_test_key=SecretStr("offline_" + secrets.token_urlsafe(24)),
+    )
+    logger = logging.getLogger(__name__)
+    provider = build_sms_provider(sms)
+    service = AuthService(
+        rs_db, api, email_provider=None, sms_provider=provider, logger=logger
+    )
+    email_worker = AuthOtpDeliveryWorker(
+        rs_db,
+        mail,
+        email_provider=build_email_provider(mail),
+        sms_provider=None,
+        logger=logger,
+    )
+    sms_worker = AuthOtpDeliveryWorker(
+        rs_db, sms, email_provider=None, sms_provider=provider, logger=logger
+    )
+    from typing import TypedDict
+
+    class Metadata(TypedDict):
+        client_ip: str
+        request_id: str
+
+    meta: Metadata = {"client_ip": "127.0.0.1", "request_id": "local-pilot"}
+    jobs = rs_db.auth_otp_delivery_outbox
+    with (
+        patch("app.integrations.resend.HTTPSConnection") as https,
+        patch("app.integrations.otp.twofactor._OfflineHTTPSConnection") as offline,
+    ):
+        for transport, payload in [
+            (https, {"id": str(uuid4())}),
+            (offline, {"Status": "Success", "Details": str(uuid4())}),
+        ]:
+            response = (
+                transport.return_value.getresponse.return_value.__enter__.return_value
+            )
+            response.status = 200
+            response.read.return_value = json.dumps(payload).encode()
+
+        async def deliver(challenge: str, channel: OtpChannel) -> str:
+            if channel is OtpChannel.EMAIL:
+                assert await email_worker.process_resend_once(challenge)
+                message = json.loads(
+                    https.return_value.request.call_args.kwargs["body"]
+                )
+                code = str(message["text"].split("\n\n")[2])
+            else:
+                if await jobs.find_one(
+                    {"challenge_id": challenge, "status": "pending_resolution"}
+                ):
+                    assert await sms_worker.process_once()
+                assert await sms_worker.process_once()
+                request = offline.return_value.request.call_args
+                assert request.args == ("POST", "/API/V1/OTP/SEND")
+                code = str(json.loads(request.kwargs["body"])["var1"])
+            assert await jobs.find_one(
+                {
+                    "challenge_id": challenge,
+                    "status": "sent",
+                    "delivered_at": None,
+                    "encrypted_identity": None,
+                    "encrypted_registration": None,
+                    "encrypted_code": None,
+                    "otp_digest": None,
+                    "lease_token": None,
+                }
+            )
+            return code
+
+        registration = RegistrationEmailOtpRequest(
+            email=email,
+            phone_number=phone,
+            country_code="IN",
+            first_name="Test",
+            last_name="Pilot",
+            company_website="https://example.org",
+            terms_accepted=True,
+        )
+        challenge = await service.request_registration_email(registration, **meta)
+        code = await deliver(challenge, OtpChannel.EMAIL)
+        pending, tokens, _ = await service.verify_otp(
+            challenge_id=challenge, code=code, **meta
+        )
+        assert (
+            pending.status is UserStatus.PENDING and pending.phone_verified_at is None
+        )
+        assert tokens and not tokens.refresh_token
+        principal = await service.authenticate_access_token(tokens.access_token)
+        assert principal.scope == "registration"
+        mobile = await service.request_registration_phone(principal, **meta)
+        mobile_code = await deliver(mobile, OtpChannel.PHONE)
+        with pytest.raises(HTTPException) as missing:
+            await service.verify_otp(challenge_id=mobile, code=mobile_code, **meta)
+        assert missing.value.status_code == 401
+        active, session, _ = await service.verify_otp(
+            challenge_id=mobile, code=mobile_code, principal=principal, **meta
+        )
+        assert (
+            active.status is UserStatus.ACTIVE
+            and active.email_verified_at
+            and active.phone_verified_at
+        )
+        assert session and session.refresh_token
+        rotated = await service.refresh(session.refresh_token, **meta)
+        assert rotated.refresh_token != session.refresh_token
+        assert (
+            await service.authenticate_access_token(rotated.access_token)
+        ).scope == "full"
+        cases: list[tuple[LoginEmailOtpRequest | LoginPhoneOtpRequest, OtpChannel]] = [
+            (LoginEmailOtpRequest(email=email), OtpChannel.EMAIL),
+            (
+                LoginPhoneOtpRequest(channel="phone", phone_number=phone),
+                OtpChannel.PHONE,
+            ),
+        ]
+        for data, channel in cases:
+            login = await service.request_login(data, **meta)
+            with pytest.raises(HTTPException) as cooldown:
+                await service.request_login(data, **meta)
+            assert cooldown.value.status_code == 429
+            login_code = await deliver(login, channel)
+            _, issued, _ = await service.verify_otp(
+                challenge_id=login, code=login_code, **meta
+            )
+            assert issued and issued.refresh_token
+            with pytest.raises(HTTPException) as replay:
+                await service.verify_otp(challenge_id=login, code=login_code, **meta)
+            assert replay.value.status_code == 400
+        assert https.return_value.request.call_count == 2
+        assert offline.return_value.request.call_count == 2
+        # Use a fresh purpose to expire an issued code without changing the clock.
+        principal = await service.authenticate_access_token(rotated.access_token)
+        expiring = await service.request_step_up_otp(
+            principal=principal, channel=OtpChannel.EMAIL, **meta
+        )
+        expiring_code = await deliver(expiring, OtpChannel.EMAIL)
+        await rs_db.auth_otp_active_challenges.update_one(
+            {"challenge_id": expiring},
+            {"$set": {"expires_at": utc_now() - timedelta(seconds=1)}},
+        )
+        with pytest.raises(HTTPException) as expired:
+            await service.verify_step_up_otp(
+                principal=principal, challenge_id=expiring, code=expiring_code, **meta
+            )
+        assert expired.value.status_code == 400
+
+
+def _security_service(db: Any) -> AuthService:
+    return AuthService(
+        db,
+        _local_settings(transactional_support_email="help@example.org"),
+        email_provider=None,
+        sms_provider=MockOtpProvider(),
+        logger=logging.getLogger("test.rs"),
+    )
+
+
+def _security_worker(
+    service: AuthService, provider: MockNotificationProvider
+) -> NotificationWorker:
+    return NotificationWorker(
+        service._notifications,
+        service._delivery_cipher,
+        provider,
+        service._contact_changes,
+        email_only=True,
+    )
+
+
+@pytest.mark.asyncio
+async def test_mobile_change_security_routing_and_recovery(rs_db: Any) -> None:
+    service = _security_service(rs_db)
+    user, _, principal = await _seed_user_and_session(rs_db, service)
+    meta: dict[str, Any] = {"client_ip": "127.0.0.1", "request_id": "mobile-security"}
+    target = "+447911123457"
+    operation, challenge = await service.request_contact_change(
+        principal=principal,
+        purpose=ContactChangePurpose.MOBILE,
+        new_identity=target,
+        **meta,
+    )
+    for purpose in (OtpPurpose.CONTACT_EXISTING_MOBILE, OtpPurpose.CONTACT_NEW_MOBILE):
+        assert await rs_db.notification_outbox.count_documents({}) == 0
+        job = await rs_db.auth_otp_delivery_outbox.find_one({"challenge_id": challenge})
+        code = service._delivery_cipher.decrypt(
+            job["encrypted_code"],
+            kind="otp",
+            challenge_id=challenge,
+            channel="phone",
+            purpose=purpose.value,
+        )
+        stage, continuation = await service.verify_contact_change_by_challenge(
+            principal=principal,
+            operation_id=operation,
+            challenge_id=challenge,
+            code=code,
+            **meta,
+        )
+        if stage is ContactChangeStage.EXISTING:
+            assert continuation
+            challenge = continuation
+    jobs = await rs_db.notification_outbox.find(
+        {"contact_change_id": operation}
+    ).to_list()
+    assert len(jobs) == 3
+    routes = set()
+    for job in jobs:
+        recipient = service._delivery_cipher.decrypt(
+            job["encrypted_recipient"],
+            kind="identity",
+            challenge_id=job["notification_id"],
+            channel=job["channel"],
+            purpose="security_notification_recipient",
+        )
+        routes.add((job["channel"], recipient))
+    assert routes == {
+        ("sms", user.phone_number),
+        ("sms", target),
+        ("email", user.normalized_email),
+    }
+    provider = MockNotificationProvider()
+    worker = _security_worker(service, provider)
+    assert await worker.process_once()
+    assert not await worker.process_once()
+    assert len(provider.deliveries) == 1
+    email = provider.email_payloads[0]
+    assert "mobile number" in email.subject
+    assert all(
+        x not in email.text + email.html
+        for x in (
+            user.normalized_email,
+            str(user.phone_number),
+            target,
+            challenge,
+            operation,
+        )
+    )
+    recovered = await service.recover_contact_change(
+        user_id=user.id,
+        operation_id=operation,
+        purpose=ContactChangePurpose.MOBILE,
+        old_identity=str(user.phone_number),
+        target_identity=target,
+        **meta,
+    )
+    assert recovered["notifications_created"] == 0
+    assert await rs_db.notification_outbox.count_documents({}) == 3
+
+
+@pytest.mark.asyncio
+async def test_session_notice_ownership_once_and_retry(rs_db: Any) -> None:
+    service = _security_service(rs_db)
+    user, target, _ = await _seed_user_and_session(rs_db, service)
+    meta: dict[str, Any] = {"request_id": "session-security", "client_ip": "127.0.0.1"}
+    assert not await service.revoke_session_for_user(
+        target.id, user_id=ObjectId(), **meta
+    )
+    assert await rs_db.notification_outbox.count_documents({}) == 0
+    results = await asyncio.gather(
+        *(
+            service.revoke_session_for_user(target.id, user_id=user.id, **meta)
+            for _ in range(2)
+        )
+    )
+    assert sum(results) == 1
+    jobs = rs_db.notification_outbox
+    assert await jobs.count_documents({}) == 1
+    job = await jobs.find_one({})
+    assert user.normalized_email not in str(job)
+    assert str(target.id) not in str(job)
+    provider = MockNotificationProvider()
+    worker = _security_worker(service, provider)
+    provider.failure = True
+    assert await worker.process_once()
+    retry = await jobs.find_one({})
+    assert retry["status"] == "pending" and retry["attempts"] == 1
+    assert retry["encrypted_message"] == job["encrypted_message"]
+    assert not provider.deliveries
+    await jobs.update_one({}, {"$set": {"available_at": utc_now()}})
+    provider.failure = False
+    assert await worker.process_once()
+    assert not await worker.process_once()
+    assert len(provider.deliveries) == 1
+    channel, recipient, message = provider.deliveries[0]
+    assert (channel, recipient) == ("email", user.normalized_email)
+    assert "session" in message and user.normalized_email not in message
+    assert str(target.id) not in message and str(user.id) not in message
+    assert (
+        await jobs.count_documents(
+            {
+                "status": "sent",
+                "attempts": 2,
+                "encrypted_message": "",
+                "encrypted_recipient": "",
+                "lease_token": None,
+            }
+        )
+        == 1
+    )
+
+
+@pytest.mark.asyncio
+async def test_logout_all_single_notice_normal_logout_silent(rs_db: Any) -> None:
+    service = _security_service(rs_db)
+    user, target, _ = await _seed_user_and_session(rs_db, service)
+    meta: dict[str, Any] = {"request_id": "logout-security", "client_ip": "127.0.0.1"}
+    await service.revoke_session(target.id, user_id=user.id, **meta)
+    assert await rs_db.notification_outbox.count_documents({}) == 0
+    await service._create_session(user)
+    await service._create_session(user)
+    assert await rs_db.notification_outbox.count_documents({}) == 0
+    assert await service.revoke_all_sessions(user.id, **meta) == 2
+    assert await service.revoke_all_sessions(user.id, **meta) == 0
+    assert await rs_db.notification_outbox.count_documents({}) == 1
+    provider = MockNotificationProvider()
+    assert await _security_worker(service, provider).process_once()
+    assert provider.email_payloads[0].subject == "Your sessions were signed out"
+
+
+@pytest.mark.asyncio
+async def test_session_notice_atomicity_and_recipient_binding(
+    rs_db: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from unittest.mock import AsyncMock
+
+    service = _security_service(rs_db)
+    user, target, _ = await _seed_user_and_session(rs_db, service)
+    meta: dict[str, Any] = {"request_id": "atomic-security", "client_ip": "127.0.0.1"}
+    with monkeypatch.context() as scoped:
+        scoped.setattr(
+            service._notifications,
+            "enqueue_if_absent",
+            AsyncMock(side_effect=RuntimeError("insert failure")),
+        )
+        with pytest.raises(RuntimeError, match="insert failure"):
+            await service.revoke_session_for_user(target.id, user_id=user.id, **meta)
+    assert await rs_db.auth_sessions.count_documents({"revoked_at": None}) == 1
+    assert (
+        await rs_db.auth_audit_events.count_documents({"event_type": "session_revoked"})
+        == 0
+    )
+    assert await rs_db.notification_outbox.count_documents({}) == 0
+    assert await service.revoke_session_for_user(target.id, user_id=user.id, **meta)
+    await rs_db.notification_outbox.update_one({}, {"$set": {"user_id": ObjectId()}})
+    provider = MockNotificationProvider()
+    assert await _security_worker(service, provider).process_once()
+    assert not provider.deliveries
+    assert (
+        await rs_db.notification_outbox.count_documents(
+            {"status": "failed", "encrypted_message": "", "encrypted_recipient": ""}
+        )
+        == 1
+    )
+
+
+@pytest.mark.asyncio
+async def test_unverified_email_cannot_receive_session_notice(rs_db: Any) -> None:
+    service = _security_service(rs_db)
+    user, target, _ = await _seed_user_and_session(rs_db, service)
+    await rs_db.users.update_one(
+        {"_id": user.id}, {"$set": {"email_verified_at": None}}
+    )
+    assert await service.revoke_session_for_user(
+        target.id, user_id=user.id, request_id="unverified", client_ip="127.0.0.1"
+    )
+    assert await rs_db.notification_outbox.count_documents({}) == 0
+
+
+@pytest.mark.asyncio
+async def test_session_provider_retry_budget_clears_payload(rs_db: Any) -> None:
+    from app.modules.notifications.repository import MAX_DELIVERY_ATTEMPTS
+
+    service = _security_service(rs_db)
+    user, target, _ = await _seed_user_and_session(rs_db, service)
+    assert await service.revoke_session_for_user(
+        target.id, user_id=user.id, request_id="bounded", client_ip="127.0.0.1"
+    )
+    provider = MockNotificationProvider()
+    provider.failure = True
+    worker = _security_worker(service, provider)
+    jobs = rs_db.notification_outbox
+    for _ in range(MAX_DELIVERY_ATTEMPTS):
+        await jobs.update_one({}, {"$set": {"available_at": utc_now()}})
+        assert await worker.process_once()
+    assert not await worker.process_once()
+    assert not provider.deliveries
+    assert (
+        await jobs.count_documents(
+            {
+                "status": "failed",
+                "attempts": MAX_DELIVERY_ATTEMPTS,
+                "encrypted_recipient": "",
+                "encrypted_message": "",
+                "lease_token": None,
+            }
+        )
+        == 1
+    )

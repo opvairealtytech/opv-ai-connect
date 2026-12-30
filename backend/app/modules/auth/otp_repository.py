@@ -434,15 +434,21 @@ class AuthSessionRepository:
         session_id: MongoObjectId,
         *,
         reason: str,
+        user_id: MongoObjectId | None = None,
+        session: AsyncClientSession | None = None,
     ) -> bool:
+        query: dict[str, object] = {"_id": session_id, "revoked_at": None}
+        if user_id is not None:
+            query.update(user_id=user_id, expires_at={"$gt": utc_now()})
         result = await self._collection.update_one(
-            {"_id": session_id, "revoked_at": None},
+            query,
             {
                 "$set": {
                     "revoked_at": utc_now(),
                     "revoked_reason": reason,
                 }
             },
+            session=session,
         )
         return result.modified_count == 1
 
@@ -474,6 +480,8 @@ class AuthSessionRepository:
             "user_id": user_id,
             "revoked_at": None,
         }
+        if reason == "logout_all":
+            query["expires_at"] = {"$gt": utc_now()}
         if except_session_id is not None:
             query["_id"] = {"$ne": except_session_id}
         update = {

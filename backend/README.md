@@ -3,7 +3,7 @@
 OPV AI Connect is a multi-tenant communication platform under development at
 OPV AI REALTY TECH PVT LTD. The FastAPI backend provides application health
 checks, optional MongoDB Atlas connectivity, and an opt-in passwordless
-authentication API. Authentication requires schema version 5, a configured
+authentication API. Authentication requires schema version 6, a configured
 delivery-encryption key, a running delivery worker and configured email and SMS
 providers before it can be enabled.
 
@@ -30,4 +30,6 @@ Open [Swagger](http://127.0.0.1:8000/docs) or [ReDoc](http://127.0.0.1:8000/redo
 - [Multi-tenancy controls](docs/multi-tenancy.md)
 - [API and frontend conventions](docs/api-conventions.md)
 - [Passwordless authentication architecture and API contract](docs/authentication.md)
+- [Resend transactional email](docs/transactional-email.md)
+- [Isolated secure communication pilot](docs/communication-pilot.md)
 - [Git workflow](docs/git-workflow.md)

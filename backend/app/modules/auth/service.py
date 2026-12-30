@@ -44,7 +44,16 @@ from app.modules.auth.schemas import (
     LoginPhoneOtpRequest,
     RegistrationEmailOtpRequest,
 )
-from app.modules.notifications.models import NotificationChannel
+from app.modules.notifications.email_templates import (
+    account_notice_email,
+    contact_change_email,
+    encode_email_payload,
+)
+from app.modules.notifications.models import (
+    SESSION_PREFIX,
+    NotificationChannel,
+    notification_binding,
+)
 from app.modules.notifications.repository import NotificationRepository
 from app.modules.users.models import OnboardingStatus, UserDocument, UserStatus
 from app.modules.users.repository import InvalidStoredIdentity, UserRepository
@@ -229,7 +238,18 @@ class AuthService:
                 detail="Too many requests",
             )
 
-    def _provider(self, channel: OtpChannel) -> EmailOtpProvider | SmsOtpProvider:
+    def _require_provider(self, channel: OtpChannel) -> None:
+        # Live providers enqueue here; their credentials stay in their workers.
+        if (
+            channel is OtpChannel.EMAIL
+            and self._settings.auth_email_provider == "resend"
+        ):
+            return
+        if channel is OtpChannel.PHONE and self._settings.auth_sms_provider in (
+            "2factor_live",
+            "2factor_custom_live",
+        ):
+            return
         provider = (
             self._email_provider if channel is OtpChannel.EMAIL else self._sms_provider
         )
@@ -238,7 +258,6 @@ class AuthService:
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                 detail="Authentication is unavailable",
             )
-        return provider
 
     async def _audit_event(
         self,
@@ -375,7 +394,7 @@ class AuthService:
             client_ip=client_ip,
             request_id=request_id,
         )
-        self._provider(OtpChannel.EMAIL)
+        self._require_provider(OtpChannel.EMAIL)
         await self._check_cooldown(
             OtpPurpose.REGISTRATION_EMAIL,
             email,
@@ -457,7 +476,7 @@ class AuthService:
             client_ip=client_ip,
             request_id=request_id,
         )
-        self._provider(OtpChannel.PHONE)
+        self._require_provider(OtpChannel.PHONE)
         await self._check_cooldown(
             OtpPurpose.REGISTRATION_PHONE,
             phone_number,
@@ -492,7 +511,7 @@ class AuthService:
             client_ip=client_ip,
             request_id=request_id,
         )
-        self._provider(channel)
+        self._require_provider(channel)
         purpose = (
             OtpPurpose.LOGIN_EMAIL
             if channel is OtpChannel.EMAIL
@@ -1065,15 +1084,12 @@ class AuthService:
             expires_at=session.expires_at,
         )
         if rotated is None:
-            await self._sessions.revoke(session_id, reason="refresh_reuse")
-            await self._audit_event(
-                event_type=AuthAuditEventType.REFRESH_REUSE_DETECTED,
-                request_id=request_id,
-                identity=str(user.id),
-                client_ip=client_ip,
+            await self._revoke_with_notice(
                 user_id=user.id,
-                outcome="failure",
-                reason_code="refresh_token_reuse",
+                session_id=session_id,
+                event="refresh_reuse",
+                request_id=request_id,
+                client_ip=client_ip,
             )
             raise HTTPException(status_code=401, detail="Authentication required")
         return IssuedTokens(
@@ -1861,70 +1877,130 @@ class AuthService:
             targets.append((cast(Literal["old", "new"], role), recipient))
         return targets
 
-    async def _persist_contact_change_notifications(
+    async def _enqueue_notice(
         self,
         *,
         user_id: MongoObjectId,
+        operation_id: str,
+        notification_id: str,
+        channel: NotificationChannel,
+        recipient: str,
+        message: str,
+        session: AsyncClientSession | None,
+    ) -> bool:
+        binding = notification_binding(operation_id, user_id)
+
+        def encrypt(field: str, value: str) -> str:
+            return self._delivery_cipher.encrypt(
+                kind="identity",
+                challenge_id=notification_id,
+                channel=channel.value,
+                purpose=f"security_notification_{field}{binding}",
+                value=value,
+            )
+
+        return await self._notifications.enqueue_if_absent(
+            notification_id=notification_id,
+            contact_change_id=operation_id,
+            user_id=user_id,
+            channel=channel,
+            encrypted_recipient=encrypt("recipient", recipient),
+            encrypted_message=encrypt("message", message),
+            expires_at=utc_now() + timedelta(days=1),
+            session=session,
+        )
+
+    async def _account_notice(
+        self,
+        *,
+        user: UserDocument,
+        operation_id: str,
+        event: str,
+        session: AsyncClientSession | None,
+    ) -> str | None:
+        if (
+            user.status is not UserStatus.ACTIVE
+            or user.deleted_at is not None
+            or user.email_verified_at is None
+            or not user.normalized_email
+        ):
+            return None
+        notification_id = hmac_sha256(
+            self._secret("auth_otp_secret"),
+            "account_security_notification",
+            f"{operation_id}:{user.id}:{event}",
+        )
+        message = encode_email_payload(
+            account_notice_email(
+                event=event, support_email=self._settings.transactional_support_email
+            ),
+            event="account_security",
+            metadata={"event_type": event},
+        )
+        inserted = await self._enqueue_notice(
+            user_id=user.id,
+            operation_id=operation_id,
+            notification_id=notification_id,
+            channel=NotificationChannel.EMAIL,
+            recipient=user.normalized_email,
+            message=message,
+            session=session,
+        )
+        return notification_id if inserted else None
+
+    async def _persist_contact_change_notifications(
+        self,
+        *,
+        user: UserDocument,
         operation_id: str,
         purpose: ContactChangePurpose,
         old_identity: str,
         target_identity: str,
         session: AsyncClientSession | None = None,
     ) -> list[str]:
-        notification_channel = (
+        channel = (
             NotificationChannel.EMAIL
             if purpose is ContactChangePurpose.EMAIL
             else NotificationChannel.SMS
         )
-        notification_expiry = utc_now() + timedelta(days=1)
         created_ids: list[str] = []
         for role, recipient in self._contact_change_notification_targets(
-            old_identity=old_identity,
-            target_identity=target_identity,
+            old_identity=old_identity, target_identity=target_identity
         ):
             notification_id = self._contact_change_notification_id(
+                operation_id=operation_id, user_id=user.id, role=role
+            )
+            message = (
+                encode_email_payload(
+                    contact_change_email(
+                        recipient_role=role,
+                        support_email=self._settings.transactional_support_email,
+                    ),
+                    event="contact_change",
+                    metadata={"recipient_role": role},
+                )
+                if channel is NotificationChannel.EMAIL
+                else "A registered contact for your account was changed."
+            )
+            if await self._enqueue_notice(
+                user_id=user.id,
                 operation_id=operation_id,
-                user_id=user_id,
-                role=role,
-            )
-            encrypted_recipient = self._delivery_cipher.encrypt(
-                kind="identity",
-                challenge_id=notification_id,
-                channel=notification_channel.value,
-                purpose="security_notification_recipient",
-                value=recipient,
-            )
-            encrypted_message = self._delivery_cipher.encrypt(
-                kind="identity",
-                challenge_id=notification_id,
-                channel=notification_channel.value,
-                purpose="security_notification_message",
-                value="A registered contact for your account was changed.",
-            )
-            inserted = (
-                await self._notifications.enqueue_if_absent(
-                    notification_id=notification_id,
-                    contact_change_id=operation_id,
-                    user_id=user_id,
-                    channel=notification_channel,
-                    encrypted_recipient=encrypted_recipient,
-                    encrypted_message=encrypted_message,
-                    expires_at=notification_expiry,
-                )
-                if session is None
-                else await self._notifications.enqueue_if_absent(
-                    notification_id=notification_id,
-                    contact_change_id=operation_id,
-                    user_id=user_id,
-                    channel=notification_channel,
-                    encrypted_recipient=encrypted_recipient,
-                    encrypted_message=encrypted_message,
-                    expires_at=notification_expiry,
-                    session=session,
-                )
-            )
-            if inserted:
+                notification_id=notification_id,
+                channel=channel,
+                recipient=recipient,
+                message=message,
+                session=session,
+            ):
                 created_ids.append(notification_id)
+        if purpose is ContactChangePurpose.MOBILE:
+            account_id = await self._account_notice(
+                user=user,
+                operation_id=operation_id,
+                event="mobile_changed",
+                session=session,
+            )
+            if account_id:
+                created_ids.append(account_id)
         return created_ids
 
     async def _ensure_contact_change_success_audit(
@@ -2003,7 +2079,7 @@ class AuthService:
             session=session,
         )
         await self._persist_contact_change_notifications(
-            user_id=user_id,
+            user=updated,
             operation_id=operation_id,
             purpose=purpose,
             old_identity=old_identity,
@@ -2094,7 +2170,7 @@ class AuthService:
             else principal.user.phone_number or ""
         )
         await self._persist_contact_change_notifications(
-            user_id=principal.user.id,
+            user=principal.user,
             operation_id=operation_id,
             purpose=purpose,
             old_identity=old_identity,
@@ -2216,7 +2292,7 @@ class AuthService:
                     "audit_created": False,
                 }
             notification_ids = await self._persist_contact_change_notifications(
-                user_id=user_id,
+                user=user,
                 operation_id=operation_id,
                 purpose=purpose,
                 old_identity=normalized_old,
@@ -2699,6 +2775,78 @@ class AuthService:
     ) -> list[AuthSessionDocument]:
         return await self._sessions.list_active_by_user(user_id)
 
+    async def _revoke_with_notice(
+        self,
+        *,
+        user_id: MongoObjectId,
+        request_id: str,
+        client_ip: str,
+        event: Literal["session_revoked", "refresh_reuse", "logout_all"],
+        session_id: MongoObjectId | None = None,
+        except_session_id: MongoObjectId | None = None,
+        reason: str = "session_revoked",
+    ) -> int:
+        # Stable across transaction callback retries. Only a winning update
+        # can create an intent. No session identifier goes into the outbox.
+        operation_id = SESSION_PREFIX + secrets.token_urlsafe(24)
+        reuse = event == "refresh_reuse"
+
+        async def apply(txn: AsyncClientSession) -> int:
+            if event == "logout_all":
+                count = await self._sessions.revoke_for_user(
+                    user_id,
+                    reason=event,
+                    except_session_id=except_session_id,
+                    session=txn,
+                )
+            else:
+                if session_id is None:
+                    raise ValueError("A target session is required")
+                count = int(
+                    await self._sessions.revoke(
+                        session_id,
+                        user_id=user_id,
+                        reason=event if reuse else reason,
+                        session=txn,
+                    )
+                )
+            if not count:
+                return 0
+            await self._audit_event(
+                event_type=(
+                    AuthAuditEventType.REFRESH_REUSE_DETECTED
+                    if reuse
+                    else AuthAuditEventType.SESSION_REVOKED
+                ),
+                outcome="failure" if reuse else "success",
+                request_id=request_id,
+                identity=str(user_id),
+                client_ip=client_ip,
+                user_id=user_id,
+                reason_code=(
+                    "refresh_token_reuse"
+                    if reuse
+                    else "logout_all"
+                    if event == "logout_all"
+                    else reason
+                ),
+                session=txn,
+            )
+            user = await self._users.get(user_id, session=txn)
+            if user is not None:
+                await self._account_notice(
+                    user=user, operation_id=operation_id, event=event, session=txn
+                )
+            return count
+
+        try:
+            async with self._database.client.start_session() as txn:
+                return int(await txn.with_transaction(apply))
+        except OperationFailure as exc:
+            if exc.code == 20:
+                raise HTTPException(503, "Session revocation is unavailable") from None
+            raise
+
     async def revoke_session_for_user(
         self,
         session_id: MongoObjectId,
@@ -2708,21 +2856,16 @@ class AuthService:
         client_ip: str,
         reason: str = "session_revoked",
     ) -> bool:
-        session = await self._sessions.get(session_id)
-        if session is None or session.user_id != user_id:
-            return False
-        revoked = await self._sessions.revoke(session_id, reason=reason)
-        if revoked:
-            await self._audit_event(
-                event_type=AuthAuditEventType.SESSION_REVOKED,
-                outcome="success",
-                request_id=request_id,
-                identity=str(user_id),
-                client_ip=client_ip,
+        return bool(
+            await self._revoke_with_notice(
                 user_id=user_id,
-                reason_code=reason,
+                session_id=session_id,
+                request_id=request_id,
+                client_ip=client_ip,
+                event="session_revoked",
+                reason=reason,
             )
-        return revoked
+        )
 
     async def revoke_all_sessions(
         self,
@@ -2732,22 +2875,13 @@ class AuthService:
         request_id: str,
         client_ip: str,
     ) -> int:
-        count = await self._sessions.revoke_for_user(
-            user_id,
-            reason="logout_all",
+        return await self._revoke_with_notice(
+            user_id=user_id,
+            request_id=request_id,
+            client_ip=client_ip,
+            event="logout_all",
             except_session_id=except_session_id,
         )
-        if count:
-            await self._audit_event(
-                event_type=AuthAuditEventType.SESSION_REVOKED,
-                outcome="success",
-                request_id=request_id,
-                identity=str(user_id),
-                client_ip=client_ip,
-                user_id=user_id,
-                reason_code="logout_all",
-            )
-        return count
 
 
 def decode_bearer_header(

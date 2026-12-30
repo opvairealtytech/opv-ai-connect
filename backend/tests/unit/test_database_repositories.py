@@ -229,8 +229,9 @@ def test_schema_plan_and_indexes_are_versioned_and_named() -> None:
         "auth_sessions",
         "auth_contact_change_challenges",
         "notification_outbox",
+        "provider_webhook_events",
     }
-    assert len(INDEX_DEFINITIONS) == 40
+    assert len(INDEX_DEFINITIONS) == 42
     assert len({index.name for index in INDEX_DEFINITIONS}) == len(INDEX_DEFINITIONS)
     assert all(
         index.unique for index in INDEX_DEFINITIONS if index.name.endswith("_uq")

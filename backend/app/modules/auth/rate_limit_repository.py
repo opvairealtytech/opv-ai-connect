@@ -1,6 +1,7 @@
 from datetime import UTC, datetime, timedelta
 
 from pymongo import ReturnDocument
+from pymongo.asynchronous.client_session import AsyncClientSession
 from pymongo.errors import DuplicateKeyError
 
 from app.db.base import utc_now
@@ -18,8 +19,10 @@ class AuthRateLimitRepository:
         scope: str,
         identifier_hash: str,
         window_seconds: int,
+        session: AsyncClientSession | None = None,
+        at: datetime | None = None,
     ) -> tuple[AuthRateLimitDocument, bool]:
-        now = utc_now()
+        now = at or utc_now()
         window_seconds = max(1, window_seconds)
         epoch_seconds = int(now.timestamp())
         window_start_seconds = epoch_seconds - (epoch_seconds % window_seconds)
@@ -45,9 +48,12 @@ class AuthRateLimitRepository:
                 query,
                 update,
                 upsert=True,
+                session=session,
                 return_document=ReturnDocument.AFTER,
             )
         except DuplicateKeyError:
+            if session is not None:
+                raise  # Retry the entire transaction, never a single write.
             raw = await self._collection.find_one_and_update(
                 query,
                 update,

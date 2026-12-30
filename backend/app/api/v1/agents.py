@@ -56,7 +56,7 @@ async def require_v9(database: Database) -> None:
         raise HTTPException(503, "Agent storage unavailable") from None
     if (
         not isinstance(state["version"], int)
-        or state["version"] not in (9, 10)
+        or state["version"] < 9
         or state["missing"]
     ):
         raise HTTPException(

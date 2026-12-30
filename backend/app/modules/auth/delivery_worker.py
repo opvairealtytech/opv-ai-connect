@@ -1,18 +1,24 @@
 import asyncio
 import logging
+import re
 import secrets
 from datetime import timedelta
 from hmac import compare_digest
 
 from pymongo.errors import PyMongoError
 
-from app.core.config import Settings
+from app.core.config import AuthWorkerSettings, Settings
 from app.db.base import MongoObjectId, utc_now
 from app.db.exceptions import DuplicateRecordError
 from app.db.repository import Database
+from app.integrations.delivery import (
+    DeliveryOutcome,
+    can_send,
+    submit_with_reference,
+)
 from app.integrations.otp.providers import (
+    EmailOtpContext,
     EmailOtpProvider,
-    OtpDeliveryError,
     SmsOtpProvider,
 )
 from app.modules.auth.audit_models import AuthAuditEventType
@@ -32,7 +38,7 @@ from app.modules.auth.models import (
 from app.modules.auth.otp_repository import ActiveOtpChallengeRepository
 from app.modules.auth.privacy import hmac_sha256
 from app.modules.auth.schemas import RegistrationEmailOtpRequest
-from app.modules.auth.sms_guard import SmsDeliveryGuard
+from app.modules.auth.sms_guard import QuotaBlocked, SmsDeliveryGuard, StaleReservation
 from app.modules.users.models import OnboardingStatus, UserDocument, UserStatus
 from app.modules.users.repository import InvalidStoredIdentity, UserRepository
 
@@ -198,7 +204,67 @@ class AuthOtpDeliveryWorker:
         return (user, identity) if valid else None
 
     async def process_once(self) -> bool:
+        if (
+            self._settings.auth_email_provider == "resend"
+            or self._settings.auth_sms_provider
+            in ("2factor_live", "2factor_custom_live")
+        ):
+            raise ValueError(
+                "Live provider workers require a single selected challenge"
+            )
         delivery = await self._outbox.claim_next(lease_seconds=LEASE_SECONDS)
+        return await self._process_claim(delivery)
+
+    async def process_resend_once(self, challenge_id: str) -> bool:
+        """Claim only the selected email. Resolution may precede one submission."""
+        if not isinstance(self._settings, AuthWorkerSettings) or (
+            self._settings.auth_email_provider != "resend"
+            or not re.fullmatch(r"[A-Za-z0-9_-]{32,64}", challenge_id)
+        ):
+            raise ValueError("Invalid Resend pilot selection")
+        target = (
+            challenge_id,
+            tuple(
+                self._identity_digest(address)
+                for address in self._settings.resend_allowed_recipients
+            ),
+        )
+        delivery = await self._outbox.claim_next(
+            lease_seconds=LEASE_SECONDS, email_target=target
+        )
+        if delivery is not None and delivery.stage is OtpDeliveryStage.RESOLUTION:
+            await self._process_claim(delivery)
+            delivery = await self._outbox.claim_next(
+                lease_seconds=LEASE_SECONDS, email_target=target
+            )
+        return await self._process_claim(delivery)
+
+    async def process_twofactor_once(self, challenge_id: str) -> bool:
+        """Claim only the selected SMS challenge for the exact worker allowlist."""
+        if not isinstance(self._settings, AuthWorkerSettings) or (
+            self._settings.auth_sms_provider
+            not in ("2factor_live", "2factor_custom_live")
+            or not re.fullmatch(r"[A-Za-z0-9_-]{32,64}", challenge_id)
+        ):
+            raise ValueError("Invalid live 2Factor pilot selection")
+        target = (
+            challenge_id,
+            tuple(
+                self._identity_digest(number)
+                for number in self._settings.twofactor_allowed_numbers
+            ),
+        )
+        delivery = await self._outbox.claim_next(
+            lease_seconds=LEASE_SECONDS, sms_target=target
+        )
+        if delivery is not None and delivery.stage is OtpDeliveryStage.RESOLUTION:
+            await self._process_claim(delivery)
+            delivery = await self._outbox.claim_next(
+                lease_seconds=LEASE_SECONDS, sms_target=target
+            )
+        return await self._process_claim(delivery)
+
+    async def _process_claim(self, delivery: AuthOtpDeliveryDocument | None) -> bool:
         if delivery is None:
             return False
         if delivery.stage is OtpDeliveryStage.RESOLUTION:
@@ -389,6 +455,12 @@ class AuthOtpDeliveryWorker:
         )
 
     async def _deliver(self, delivery: AuthOtpDeliveryDocument) -> None:
+        sms = delivery.channel is OtpChannel.PHONE
+        if sms and delivery.available_at >= delivery.expires_at:
+            await self._terminal_failure(
+                delivery, OtpDeliveryErrorCode.PROVIDER_UNAVAILABLE
+            )
+            return
         if (
             delivery.user_id is None
             or delivery.otp_digest is None
@@ -543,12 +615,24 @@ class AuthOtpDeliveryWorker:
                 OtpDeliveryErrorCode.PROVIDER_NOT_CONFIGURED,
             )
             return
-        if delivery.channel is OtpChannel.PHONE and self._sms_guard is not None:
-            allowed, reason = await self._sms_guard.consume_quota(
-                phone_number=destination,
-                user_id=delivery.user_id,
-            )
-            if not allowed:
+        if sms:
+            if self._sms_guard is None:
+                await self._terminal_failure(
+                    attempt, OtpDeliveryErrorCode.PROVIDER_NOT_CONFIGURED
+                )
+                return
+            try:
+                await self._sms_guard.reserve(
+                    phone_number=destination,
+                    user_id=delivery.user_id,
+                    authorize=lambda session: self._outbox.authorize_send(
+                        attempt, session=session
+                    ),
+                )
+            except StaleReservation:
+                return
+            except QuotaBlocked as blocked:
+                reason = blocked.reason
                 finished = await self._outbox.finish(
                     attempt,
                     status=OtpDeliveryStatus.SUPPRESSED,
@@ -569,14 +653,48 @@ class AuthOtpDeliveryWorker:
                         reason_code=reason or "sms_delivery_blocked",
                     )
                 return
-        try:
-            await provider.send(
+        elif not await self._outbox.authorize_send(attempt):
+            return
+        if sms and not await self._is_current_generation(attempt):
+            await self._outbox.finish(attempt, status=OtpDeliveryStatus.SUPPRESSED)
+            return
+        if not can_send(attempt.lease_until, attempt.expires_at):
+            return
+        if not sms and self._email_provider is not None:
+            send = self._email_provider.send(
                 destination,
                 code,
-                idempotency_key=delivery.challenge_id,
+                idempotency_key=attempt.challenge_id,
+                context=EmailOtpContext(
+                    attempt.purpose, attempt.created_at, attempt.expires_at
+                ),
             )
-        except OtpDeliveryError:
-            self._logger.warning("Authentication OTP delivery attempt failed.")
+        else:
+            send = provider.send(
+                destination, code, idempotency_key=attempt.challenge_id
+            )
+        outcome, provider_reference = await submit_with_reference(send, sms=sms)
+        resend = not sms and self._settings.auth_email_provider == "resend"
+        live_twofactor = sms and self._settings.auth_sms_provider in (
+            "2factor_live",
+            "2factor_custom_live",
+        )
+        if outcome is not DeliveryOutcome.ACCEPTED:
+            self._logger.warning(
+                "Authentication OTP delivery failed: %s", outcome.value
+            )
+            # Only Resend OTPs replay uncertain requests under the same bounded key.
+            if live_twofactor or (
+                outcome is not DeliveryOutcome.RETRYABLE
+                and not (resend and outcome is DeliveryOutcome.AMBIGUOUS)
+            ):
+                await self._terminal_failure(
+                    attempt,
+                    OtpDeliveryErrorCode.PROVIDER_NOT_CONFIGURED
+                    if outcome is DeliveryOutcome.CONFIGURATION
+                    else OtpDeliveryErrorCode.PROVIDER_UNAVAILABLE,
+                )
+                return
             if (
                 attempt.delivery_attempts >= self._settings.auth_delivery_max_attempts
                 or utc_now() >= attempt.expires_at
@@ -590,15 +708,32 @@ class AuthOtpDeliveryWorker:
                 2 ** (attempt.delivery_attempts - 1) * 5,
                 MAX_RETRY_SECONDS,
             )
+            retry_at = utc_now() + timedelta(seconds=backoff)
+            if resend and retry_at >= attempt.expires_at:
+                await self._terminal_failure(
+                    attempt, OtpDeliveryErrorCode.ATTEMPTS_EXHAUSTED
+                )
+                return
             await self._outbox.retry(
                 attempt,
-                available_at=utc_now() + timedelta(seconds=backoff),
+                available_at=retry_at,
                 error_code=OtpDeliveryErrorCode.PROVIDER_UNAVAILABLE,
             )
             return
         await self._outbox.finish(
             attempt,
             status=OtpDeliveryStatus.SENT,
+            accepted_only=resend
+            or (
+                sms
+                and self._settings.auth_sms_provider
+                in ("2factor", "2factor_live", "2factor_custom_live")
+            ),
+            provider_reference=(
+                str(provider_reference)
+                if resend and provider_reference is not None
+                else None
+            ),
         )
 
     async def _terminal_failure(

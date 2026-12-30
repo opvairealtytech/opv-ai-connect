@@ -55,3 +55,8 @@ class InvitationOutboxDocument(MongoDocument):
     lease_token: str | None = None
     created_at: UTCDateTime
     updated_at: UTCDateTime
+    provider_reference: str | None = Field(default=None, max_length=128)
+    provider_status: str | None = Field(default=None, max_length=32)
+    provider_event_id: str | None = Field(default=None, max_length=128)
+    provider_event_at: UTCDateTime | None = None
+    provider_event_rank: int = Field(default=0, ge=0)

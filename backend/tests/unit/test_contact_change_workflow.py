@@ -641,7 +641,9 @@ async def test_synthetic_outbox_contact_change_delivery(
         contact_change_id="o" * 32,
         contact_stage="existing",
         lease_token="lease",
+        lease_until=now + timedelta(seconds=60),
     )
+    monkeypatch.setattr(worker._outbox, "authorize_send", AsyncMock(return_value=True))
     monkeypatch.setattr(worker, "_ensure_challenge", AsyncMock(return_value=True))
     monkeypatch.setattr(worker, "_is_current_generation", AsyncMock(return_value=True))
     monkeypatch.setattr(
@@ -747,7 +749,11 @@ async def test_mobile_change_queues_old_and_new_notifications(
         purpose=ContactChangePurpose.MOBILE,
         target_identity="+447911123457",
     )
-    assert enqueue.await_count == 2
+    assert [call.kwargs["channel"].value for call in enqueue.await_args_list] == [
+        "sms",
+        "sms",
+        "email",
+    ]
 
 
 @pytest.mark.asyncio

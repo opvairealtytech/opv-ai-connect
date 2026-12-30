@@ -118,6 +118,7 @@ async def test_notification_worker_delivers_encrypted_email_and_sms() -> None:
         created_at=now,
         updated_at=now,
         lease_token="lease",
+        lease_until=now + timedelta(seconds=60),
     )
     repository = cast(
         NotificationRepository,
@@ -163,6 +164,30 @@ async def test_notification_worker_does_not_send_before_completion() -> None:
 
 
 @pytest.mark.asyncio
+async def test_resend_notification_worker_only_claims_email() -> None:
+    claim_next = AsyncMock(return_value=None)
+    repository = cast(
+        NotificationRepository,
+        SimpleNamespace(claim_next=claim_next),
+    )
+    provider = MockNotificationProvider()
+    worker = NotificationWorker(
+        repository,
+        OtpDeliveryCipher(SecretStr(Fernet.generate_key().decode("ascii"))),
+        provider,
+        cast(ContactChangeRepository, object()),
+        email_only=True,
+    )
+
+    assert not await worker.process_once()
+    claim_next.assert_awaited_once_with(
+        channel=NotificationChannel.EMAIL,
+        notification_id=None,
+    )
+    assert provider.deliveries == []
+
+
+@pytest.mark.asyncio
 async def test_completion_wait_does_not_consume_provider_attempts() -> None:
     database = FakeDatabase()
     repository = NotificationRepository(cast(Database, database))
@@ -182,6 +207,7 @@ async def test_completion_wait_does_not_consume_provider_attempts() -> None:
         created_at=now,
         updated_at=now,
         lease_token="lease",
+        lease_until=now + timedelta(seconds=60),
     )
     database.collection.update_one = AsyncMock(
         return_value=SimpleNamespace(modified_count=1)

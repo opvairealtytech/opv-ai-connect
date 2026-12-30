@@ -11,6 +11,7 @@ ATLAS_HOST = "opv-connect-dev.50wow18.mongodb.net"
 MIGRATION_USER = "opv_migration_v8_dev"
 V9_MIGRATION_USER = "opv_migration_v9_dev"
 V10_MIGRATION_USER = "opv_migration_v10_dev"
+V11_MIGRATION_USER = "opv_migration_v11_dev"
 
 
 def approved_atlas_uri_for_user(uri: str, migration_user: str) -> str:
