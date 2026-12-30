@@ -1,39 +1,48 @@
 # Passwordless authentication
 
 Authentication is opt-in (`AUTH_ENABLED=false` by default) and requires
-MongoDB schema version 5 and a running delivery worker. It uses six-digit email and SMS one-time passcodes;
+MongoDB schema version 6 and a running delivery worker. It uses six-digit email and SMS one-time passcodes;
 there are no passwords, password resets, CAPTCHA, social sign-in or free trials.
 Registration requires email, first and last name, ISO country code, company
 website, E.164 mobile number and explicit terms acceptance. Marketing consent
 defaults to false.
 
+The current consolidated initializer applies the authentication baseline at
+schema version 6. Historical V1-V5 changes are represented by that initializer;
+there are no separate V1-V5 operator commands. V7 (organization idempotency),
+V8 (invitations), V9 (agent builder), and V10 (persistent knowledge) are
+sequential, additive migrations for other features. An isolated communication
+pilot needs V6 and must not run V7-V10 unless those features are separately
+in scope. See the [schema sequence and local pilot procedure](communication-pilot.md).
+
 ## Registration sequence
 
 ```text
 Browser                    API                   MongoDB         Worker          Provider
-  | POST register/request   |                       |               |                |
+  | POST register/request-otp |                       |               |                |
   |------------------------>| queue encrypted registration request    |                |
   |                         |---------------------->|               |                |
   |<---- 202 + challenge ---|                       |               |                |
   |                         |                       |<-- claim job --|                |
   |                         |                       |               | resolve/create |
   |                         |                       |               |-- send OTP ---->|
-  | POST register/verify    |                       |                    |
+  | POST register/verify-otp |                       |                    |
   |------------------------>| atomically consume OTP|                    |
   |                         | mark email verified  |                    |
-  |<-- access + cookies ----|                       |                    |
+  |<-- registration token --|                       |                    |
   | POST register/request-otp (channel=phone, Bearer access)             |
   |------------------------>| enqueue SMS OTP        |               |                |
   | POST register/verify-otp|                       |                    |
   |------------------------>| atomically consume OTP; mark phone verified|
-  |<-- access token --------|                       |                    |
-  | complete customer onboarding using the onboarding application       |
+  |<-- full access + refresh and CSRF cookies ------|                    |
 ```
 
-Email verification moves the account to `pending_phone_verification`; phone
-verification moves it to `pending_onboarding`. This API does not complete
-customer onboarding or grant dashboard access. Existing protected application
-routes must use the completed-onboarding authentication dependency.
+Email verification keeps the user pending, moves onboarding to
+`pending_phone_verification` and issues a registration-scoped bearer without
+refresh cookies. The matching registration bearer is required to request and
+verify the mobile challenge. For new registrations the phone verification
+update requires the email verification timestamp and sets the user active
+and onboarding completed. Full session issuance follows that update.
 Legacy records are not automatically treated as completed or as having accepted
 terms; they require a separate reviewed verification/onboarding path before
 they become eligible for login.
@@ -185,7 +194,7 @@ require `onboarding_status=completed`.
 
 ## Configuration and providers
 
-Set `AUTH_ENABLED=true` only after explicitly applying and verifying schema v5.
+Set `AUTH_ENABLED=true` only after explicitly applying and verifying schema v6.
 Core settings use the `AUTH_` prefix:
 
 | Setting | Purpose |
@@ -200,8 +209,8 @@ Core settings use the `AUTH_` prefix:
 | `AUTH_OTP_RESEND_COOLDOWN_SECONDS` | Per-identity send cooldown |
 | `AUTH_RATE_LIMIT_WINDOW_SECONDS`, `AUTH_RATE_LIMIT_IDENTITY_MAX`, `AUTH_RATE_LIMIT_IP_MAX` | Distributed request throttling |
 | `AUTH_DELIVERY_MAX_ATTEMPTS`, `AUTH_DELIVERY_POLL_INTERVAL_SECONDS` | Bounded provider retries and worker polling cadence |
-| `AUTH_EMAIL_PROVIDER` | `disabled`, `smtp`, or development/testing `mock` |
-| `AUTH_SMS_PROVIDER` | `disabled`, configured generic HTTPS `http` adapter, or development/testing `mock` |
+| `AUTH_EMAIL_PROVIDER` | `disabled`, `smtp`, `resend` (OTP only), or development/testing `mock` |
+| `AUTH_SMS_PROVIDER` | `disabled`, generic HTTPS `http`, development/testing `mock`, offline fixture `2factor`, or explicitly gated pilot `2factor_live` / `2factor_custom_live` |
 | `AUTH_SMTP_HOST`, `AUTH_SMTP_PORT`, `AUTH_SMTP_USERNAME`, `AUTH_SMTP_PASSWORD`, `AUTH_EMAIL_FROM` | SMTP delivery configuration |
 | `AUTH_SMS_URL`, `AUTH_SMS_TOKEN`, `AUTH_SMS_SENDER` | Generic HTTPS JSON SMS adapter configuration |
 
@@ -211,23 +220,260 @@ No provider credentials are included in this repository. The SMS HTTP adapter
 uses a generic JSON contract (`sender`, `to`, `message`) and may require a
 provider-specific adapter before it can be used with a vendor.
 
+## Resend email OTP delivery
+
+Use `AUTH_EMAIL_PROVIDER=resend` and
+`AUTH_EMAIL_FROM=noreply@opvaiconnect.com` on both the API and the OTP
+worker. The transport fixes the display name to OPV AI Connect and rejects
+other sender addresses. Keep the existing authentication, SMS and MongoDB
+prerequisites. This selection applies only to registration, login, step-up
+and both email-change verification stages.
+
+Inject the domain-restricted, sending-only `RESEND_API_KEY` into the
+`scripts.auth_delivery_worker` process through a secret manager. The worker
+checks the credential format at startup. Actual permission checks require
+an approved delivery test. The API only checks routing configuration and
+queues work. Monitor the worker separately. The notification launcher also
+uses AuthWorkerSettings and reads .env.worker. Isolate the OTP worker's
+process environment and working directory from other workers. Keep the
+notification launcher on its own mock configuration. Do not put the sending
+key in API settings, shell history, templates or a shared environment file.
+
+`RESEND_TIMEOUT_SECONDS` defaults to 10 and accepts 1 through 15 seconds.
+The transport sends one HTTPS request per authorized attempt to
+`api.resend.com/emails`. Redirects are rejected. Disable open and click
+tracking for the sending domain in Resend before real delivery. The HTML
+and text templates contain no remote resources and show the original UTC
+expiry. Never log HTTP headers, bodies, addresses or challenge identifiers.
+
+For a controlled run configure the worker with `RESEND_ALLOWED_RECIPIENTS`,
+a JSON array of 1?10 exact lowercase addresses. No wildcards. Pilot with
+one consenting recipient. Use `--resend-once` in an interactive terminal.
+The worker matches a single challenge, email channel and allowlisted identity
+digest in the atomic claim, then checks the final recipient before HTTPS.
+It may resolve the job and attempt one submission. It cannot poll the queue
+continuously in Resend mode. A normal exit alone does not prove acceptance.
+
+The worker derives an opaque, namespaced key from the random challenge ID.
+It schedules transient failures and ambiguous outcomes for a later invocation
+with the same challenge and identical content,
+subject to the attempt budget and original expiration. OTP lifetime is at most
+900 seconds, within Resend's 24-hour idempotency window. Drain or expire
+in-flight jobs before changing provider, template content or sender settings.
+An idempotency payload conflict terminates the job. Authorization failures
+and exhausted daily or monthly quotas require operator review.
+
+A validated provider UUID indicates acceptance. The OTP outbox then records
+`sent` with `delivered_at` unset and clears encrypted delivery material.
+The UUID is discarded. There is no receipt reconciliation here. Only the
+existing backend verification flow can consume an OTP or verify an identity.
+
+## 2Factor OTP transports
+
+[2Factor's public API guide](https://www.2factor.in/v4/services/bulk-sms-api.html)
+documents a POST to `https://2factor.in/API/V1/OTP/SEND` with `X-API-Key` and
+JSON fields `to`, `template_name` and `var1`. The existing `2factor` provider
+remains an offline fixture only. The offline adapter is created only for
+`AuthWorkerSettings`; the normal worker launcher refuses it before database
+access, and its connection class refuses before DNS. Only mocked tests exercise
+its request construction. Keep normal development on mock.
+
+Offline settings require `ENVIRONMENT=testing`, `AUTH_SMS_PROVIDER=2factor`,
+`AUTH_SMS_ALLOWED_COUNTRIES=["IN"]` and the enabled SMS circuit breaker.
+Omit generic HTTP URL and token settings. Tests generate a synthetic
+`TWOFACTOR_TEST_KEY` with an offline_ prefix and 16 to 64 URL-safe suffix
+characters. Never supply a real credential. `TWOFACTOR_TIMEOUT_SECONDS`
+defaults to 10 and accepts 1 through 15 seconds.
+
+### Provisional contract and outcomes
+
+- Preserve the complete Indian E.164 number including the plus sign.
+  Set `TWOFACTOR_TEMPLATE_NAME` explicitly on the test worker. Use a synthetic
+  name of 1?64 ASCII letters, digits, underscores or hyphens. The worker
+  places the existing six-digit string in `var1`, including leading zeroes.
+  No shared account template is selected by default.
+-   The offline fixture requires HTTP 200, Status set to Success and Details
+  containing a nonzero canonical UUID. This conservative response shape
+  requires account confirmation. The worker discards the reference, records
+  acceptance as sent and leaves `delivered_at` unset.
+- HTTP 200 with Error is a terminal rejection. Authorization and redirect
+  failures are configuration failures. Only HTTP 429 with an explicit Error
+  response is modeled as a retryable refusal. A timeout, 5xx, malformed
+  success or uncertain outcome fails closed. Confirm rejection semantics
+  before using any retry in production.
+- No provider idempotency guarantee is assumed. The existing SMS quota
+  transaction, lease, generation check and crash marker protect each
+  submission. Never replay an ambiguous SMS or switch transports on timeout.
+
+### Header-authenticated live transport
+
+The existing header-based transport remains available only through the explicit
+`AUTH_SMS_PROVIDER=2factor_live` selection. It uses POST
+`/API/V1/OTP/SEND`, `X-API-Key`, and JSON fields `to`, `template_name`, and
+`var1`. It is independent of the Custom OTP transport below; neither transport
+falls back to the other.
+
+Its fixed HTTPS host, default certificate/hostname verification, bounded
+timeout, response limit, and redirect rejection remain unchanged. Only HTTP 200
+with `{"status":"sent","session_id":"..."}` is provider acceptance. It is not
+proof of handset receipt. Failures are terminal for this one-shot path.
+
+### Custom OTP URL transport (disabled by default)
+
+The separate `AUTH_SMS_PROVIDER=2factor_custom_live` mode implements the
+account's dashboard-provided Custom OTP contract:
+
+```text
+GET https://2factor.in/API/V1/:api_key/SMS/:phone_number/:otp_value/:otp_template_name
+```
+
+The provider host is fixed to `2factor.in`. The API key, canonical Indian E.164
+mobile (including `+91`), backend-generated six-digit OTP and configured
+template are individually percent-encoded as path segments; the `+` is sent as
+`%2B`. `OPV_PRORTAL` is the approved temporary template name supplied for this
+pilot. `AUTOGEN` and provider-side OTP verification are not used.
+
+The adapter verifies TLS certificates and hostname, uses the configured
+1–15-second timeout and bounded response, does not follow redirects, and accepts
+only HTTP 200 with exactly `{"Status":"Success","Details":"<session-id>"}`.
+Malformed or ambiguous outcomes are terminal; the worker never automatically
+retries this transport or switches to the header-based API. The provider
+reference is discarded and terminal outbox payload cleanup remains in effect.
+
+**URL logging risk:** this API places the credential, phone number and OTP in
+the HTTPS request path. The client disables HTTP debug output and does not
+include the request target in application exceptions or logs. HTTPS protects
+the path in transit, but cannot prevent 2Factor, its edge infrastructure, or
+any provider-side proxy/WAF/APM/access-log system from recording it. Before any
+live use, obtain provider confirmation of path redaction and retention controls.
+If the provider cannot confirm suitable protections, do not use this transport;
+prefer the header-based route.
+
+Both live transports are development/testing pilot-only and require the same
+worker-only key, exactly one canonical Indian mobile in
+`TWOFACTOR_ALLOWED_NUMBERS`, India-only country scope, circuit breaker,
+account/template confirmation flags, one selected challenge, and interactive
+`SEND ONE 2FACTOR SMS` approval. Credentials are absent from API configuration.
+The live flags default to false. SMS quotas, encrypted outbox, lease ownership,
+generation checks, replay prevention and ambiguous-outcome handling remain in
+the shared worker path.
+
+Select one transport explicitly. For the new Custom OTP route, use:
+
+```powershell
+.\.venv\Scripts\python.exe -m scripts.communication_pilot verify
+.\.venv\Scripts\python.exe -m scripts.communication_pilot run-api --twofactor-custom-sms-queue
+```
+
+Complete and verify the registration email step first. Request the phone OTP
+through the authenticated registration-phone route. Only after separate
+approval for that exact SMS, use a worker terminal and inject the key without
+writing it into a file or command history:
+
+```powershell
+$secureKey = Read-Host -Prompt '2Factor API key (hidden)' -AsSecureString
+$ptr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secureKey)
+try {
+    $env:TWOFACTOR_API_KEY = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($ptr)
+} finally {
+    [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($ptr)
+    $secureKey.Dispose()
+}
+$env:TWOFACTOR_ALLOWED_NUMBERS = '["+91<approved-mobile>"]'
+$env:TWOFACTOR_TEMPLATE_NAME = 'OPV_PRORTAL'
+$env:TWOFACTOR_LIVE_ENABLED = 'true'
+$env:TWOFACTOR_ACCOUNT_COMPATIBILITY_CONFIRMED = 'true'
+$env:TWOFACTOR_TEMPLATE_APPROVAL_CONFIRMED = 'true'
+try {
+    .\.venv\Scripts\python.exe -m scripts.communication_pilot run-twofactor-custom-once
+    if ($LASTEXITCODE) { throw 'The one-shot worker did not complete successfully.' }
+} finally {
+    Remove-Item Env:\TWOFACTOR_API_KEY -ErrorAction SilentlyContinue
+}
+```
+
+The launcher passes the key only to the worker subprocess and removes it from
+its own process environment after that subprocess exits. The PowerShell
+`finally` block removes it from the terminal process environment as well. The
+worker prompts for the selected challenge ID without echo and requires the
+typed one-send confirmation before database access. Verify receipt privately,
+then verify the OTP through the existing backend endpoint; do not ask the
+provider to verify it. Check terminal outbox cleanup and pending-mobile
+registration status. Do not retry or request a replacement after any uncertain
+provider outcome without new approval.
+
+The header-based transport remains available via
+`run-api --twofactor-sms-queue` and `run-twofactor-once`; those commands do not
+select the Custom OTP route.
+
+The mode requires all of the following worker settings:
+
+- `AUTH_SMS_PROVIDER=2factor_live` or `2factor_custom_live`,
+  `AUTH_SMS_ALLOWED_COUNTRIES=["IN"]` and
+  `AUTH_SMS_CIRCUIT_BREAKER_ENABLED=true`.
+- `TWOFACTOR_LIVE_ENABLED=true` only for an explicitly approved one-shot.
+- `TWOFACTOR_API_KEY`, injected only into the worker process by secret
+  management. Never put it in API settings, source, command history or shared
+  environment files.
+- `TWOFACTOR_ALLOWED_NUMBERS` as a JSON list containing exactly one canonical
+  `+91` mobile number. It is not a wildcard or a country-wide allowlist.
+- `TWOFACTOR_TEMPLATE_NAME`, configurable by environment. `OPV_PRORTAL` is
+  the dashboard-provided approved temporary template for this pilot. The
+  implementation cannot independently verify account-side template state.
+- `TWOFACTOR_ACCOUNT_COMPATIBILITY_CONFIRMED=true` and
+  `TWOFACTOR_TEMPLATE_APPROVAL_CONFIRMED=true` only after written,
+  account-specific confirmation. These flags are operator attestations, not
+  provider verification. All live and confirmation flags default to false.
+
+No real key or provider request was used to implement or test either live
+transport. Confirm account-specific DLT, sender/template, variable mapping,
+billing, rejection semantics, fallback behavior and delivery reporting before
+controlled delivery. Keep email mocked/disabled for SMS-only tests, preserve
+the existing quota limits and circuit breaker, and maintain mandatory
+email-then-mobile registration verification.
+
+### Gate before a controlled live pilot
+
+1. Retain the dashboard approval for the exact Connect template and confirm the
+   product-specific sender header, template text, variable position, service
+   category, operator chain and applicable consent. Do not reuse another
+   product's template or assume approval transfers.
+2. Obtain written confirmation of this account's selected route (header or
+   Custom OTP), E.164 format, response schema, definite rejection signals,
+   billing, fallback channels and delivery reports. Block provider-generated
+   fallback OTP.
+3. Keep a separate Connect credential, database and quota policy. The
+   owner-reported shared balance is not a Connect allocation. Neither the
+   account balance nor a second product's usage is visible to the local
+   guard. Confirm provider-side subaccount or spending isolation and an
+   approved Connect budget before any pilot. Do not raise local caps based
+   on the shared credit balance. Preserve the circuit breaker, destination
+   and account limits, and the OTP slot reserved in each window.
+4. Keep live flags false until every item is confirmed and the owner separately
+   approves the exact recipient and single send. See
+   [the combined pilot](development.md#combined-delivery-pilot) for offline
+   validation.
+
 ## Separate database identities
 
-The API, OTP delivery worker and schema migration must use distinct MongoDB
-users and connection URIs. The application never creates these users or
-changes Atlas roles. Store each secret in the corresponding deployment secret
-store or ignored local file; never copy connection strings into command
-history, logs or source control.
+The API, OTP delivery worker, notification worker, invitation worker and schema
+migration must use distinct MongoDB users and connection URIs. The application
+never creates these users or changes database roles. Store each secret in the
+corresponding deployment secret store or ignored local file; never copy
+connection strings into command history, logs or source control.
 
 | Process | URI setting / local env file | Minimum authentication-related actions |
 | --- | --- | --- |
 | API | `MONGODB_URI` / `.env` | `find`, `insert`, and `update` only on the collections its routes use: `users`, `auth_otp_active_challenges`, `auth_otp_delivery_outbox`, `auth_sessions`, and `auth_rate_limits`; `insert` on `auth_audit_events`. Add existing application collections needed by non-auth routes, still without DDL or delete actions. |
 | OTP worker | `AUTH_WORKER_MONGODB_URI` / `.env.worker` | `find`/`insert` on `users`; `find`/`update` on `auth_otp_active_challenges` and `auth_otp_delivery_outbox`; `insert` on `auth_audit_events`. No session, rate-limit, index, validator, or collection-management privileges. |
+| Contact-change notification worker | `NOTIFICATION_WORKER_MONGODB_URI` / `.env.notification-worker` | `find`/`update` on `notification_outbox`; `find` on `auth_contact_change_challenges`; `insert` on `auth_audit_events`. Add `auth_rate_limits` actions only when processing the existing SMS notification channel. |
+| Invitation worker | `INVITATION_WORKER_MONGODB_URI` / `.env.invitation-worker` | See the resource-level invitation worker table in [organization-invitations-v8.md](organization-invitations-v8.md#database-identities-and-exact-actions). |
 | Migration operator | `MONGODB_MIGRATION_URI` / `.env.migration` | Temporary database-scoped `listCollections` and `createCollection`; collection-scoped `listIndexes`, `collMod` and `createIndex` for the migration's validator/index collections; `find`, `insert`, and `update` on `opv_schema_versions`; and `find`/`update` on `users` for idempotent legacy-field backfills. No `dropCollection`, `dropIndex`, or remove privileges. Remove or disable this user after migration. |
 
-`AUTH_WORKER_MONGODB_URI` and `MONGODB_MIGRATION_URI` are explicit
-validation aliases. A process started with only `MONGODB_URI` must not fall
-back to that credential. The checked-in `.env.worker.example` and
+Worker and migration URI settings are explicit validation aliases. A worker
+started with only `MONGODB_URI` must not fall back to that credential. The
+checked-in `.env.worker.example`, `.env.notification-worker.example`,
+`.env.invitation-worker.example` and
 `.env.migration.example` contain placeholders only. Populate local copies
 with different database users and verify the assigned role in Atlas before
 starting either process. The migration role requires temporary collection
@@ -251,12 +497,13 @@ claims jobs with
 atomic expiring leases, applies bounded exponential retries, rechecks account
 eligibility before delivery, and marks terminal jobs without exposing provider
 errors. Jobs and encrypted payloads expire with the OTP TTL. Configure a
-stable key and run `python -m scripts.auth_delivery_worker` alongside the API.
+stable key. Use the scoped command above for Resend. For mock delivery run
+`python -m scripts.auth_delivery_worker` alongside the API.
 Provider errors do not change the generic 202 response. If all delivery
 attempts fail, the challenge is invalidated and a privacy-safe audit event is
 recorded; a new request can be made after the cooldown.
 
-The worker supplies the challenge ID as the provider idempotency key. The
+The worker supplies the challenge ID to the adapter for idempotency. The
 generic SMS adapter forwards `Idempotency-Key`; an SMS vendor must honor it for
 provider-side deduplication. SMTP uses a stable Message-ID but SMTP does not
 guarantee idempotent delivery: a timeout after acceptance can still produce a
@@ -321,14 +568,14 @@ in this change.
 
 When contact-change verification completes the `new` stage, `AuthService` runs
 contact replacement, session revocation, completion marking, persistence of
-both security notification intents (old and new contact), and the
+old and new contact notices, the verified-account email for mobile changes, and the
 `contact_change_succeeded` audit event inside a MongoDB multi-document
 transaction when supported by the deployment (`session.with_transaction`).
 If contact replacement fails or any write in the transaction raises, the
 transaction aborts so no success notifications, completion marks, or success
 audit events are committed.
 
-Each notification intent uses a deterministic 64-hex HMAC identifier derived
+Each old/new notification intent uses a deterministic 64-hex HMAC identifier derived
 from `(operation_id, user_id, role)` (`role` in `{"old", "new"}`). Re-running
 enqueue or recovery suppresses duplicates against `notification_outbox`'s
 unique `notification_id` index. Multi-document transaction support is required:
@@ -351,9 +598,41 @@ Real-provider idempotency limitations:
 - HTTP SMS and email APIs vary in `Idempotency-Key` support and retention
   windows; a vendor retry after the window expires or without vendor-side
   deduplication can deliver duplicate messages.
-- Across a database-to-provider boundary, delivery is therefore at-least-once
-  unless a vendor-specific adapter enforces strong idempotency guarantees.
-  Provider-specific adapters must be validated before production rollout.
+- A successful provider call means acceptance. It does not establish handset
+  or mailbox delivery. Workers distinguish acceptance, retryable rejection,
+  permanent failure, configuration failure and ambiguous submission in memory.
+  Existing MongoDB statuses and error codes are unchanged.
+- Before SMS I/O the worker sets the processing record's `available_at` to
+  `expires_at` in the quota reservation transaction. Only a known retryable
+  rejection reopens the job. A timeout, unknown exception or recovery of a
+  marked job fails closed. A crash between reservation and submission may
+  therefore lose a message. Request a fresh challenge through the normal
+  cooldown and rate limits. Never replay an uncertain submission manually.
+- Workers require a current lease token with over 30 seconds left before
+  dispatch. Completion, retry and deferral require an unexpired owned lease.
+  A timeout cannot recall a request already handed to an external provider.
+  Stop old workers before deploying this behavior. Older workers do not
+  understand the SMS recovery marker.
+
+### Resend transactional email notices
+
+The encrypted notification outbox sends completed email-change notices to both
+the old and newly verified addresses. Resend uses the existing fixed-origin
+transport; its key is held only by the separately configured notification
+worker. The API stores rendered content encrypted so retries retain an identical
+payload. A completed mobile change keeps the old and new mobile intents and
+adds one email to the active account's verified address. The contact-change
+transaction already ends sessions, so this produces no extra session email.
+
+Explicit session revocation, logout-all and refresh-token reuse that actually
+revokes a session enqueue a security email in the same transaction as the
+revocation and audit record. The session write checks ownership and only a
+winning update can enqueue. Routine logout remains separate. The account
+must be active, undeleted and have a verified email address to receive a
+notice. Session notifications require MongoDB transaction support.
+
+See [the account security event matrix](transactional-email.md#account-security-events-com-5b)
+for recipient selection, intentional exclusions and worker rollout.
 
 ### Trusted-proxy IP handling and SMS abuse controls
 
@@ -366,10 +645,20 @@ Real-provider idempotency limitations:
   and configure the edge proxy to overwrite or strip untrusted forwarded
   headers.
 - SMS delivery workers enforce configurable hourly and daily quotas per
-  destination and account, a global hourly/daily SMS circuit breaker, and an
-  optional ISO alpha-2 destination country allowlist
-  (`AUTH_SMS_ALLOWED_COUNTRIES`) across every send attempt including retries.
-  `AUTH_AUDIT_RATE_LIMIT_MAX_PER_WINDOW` bounds redundant
+  destination and account, plus the configured global hourly/daily SMS
+  circuit breaker. Set `AUTH_SMS_ALLOWED_COUNTRIES` on both API and worker
+  for HTTP SMS, for example `["IN"]` for an India-only deployment. Mock and
+  disabled configurations allow an empty list. Only canonical E.164 numbers
+  resolving to exactly one recognized region pass the delivery guard.
+- SMS requires a transaction-capable MongoDB deployment. Delivery reservations
+  debit all applicable UTC windows and fence the outbox together. A denied
+  reservation rolls back. Request abuse counters and OTP attempt limits
+  remain independent. Provider I/O happens outside the transaction.
+- Notifications leave one slot per applicable window for OTPs and defer to
+  the blocking window's reset. A limit of one reserves that entire window
+  for OTPs. Notification expiry still applies. Each authorized retry takes
+  a new quota reservation.
+- `AUTH_AUDIT_RATE_LIMIT_MAX_PER_WINDOW` bounds redundant
   `rate_limit_exceeded` audit writes during sustained floods while keeping
   initial and periodic security evidence.
 
@@ -430,10 +719,10 @@ Grant least-privilege, database-scoped actions only (no `dropCollection`,
 | API | `auth_contact_change_challenges` | `find`, `insert`, `update` | Adds `completed_at` and strict digest patterns |
 | API | `notification_outbox` | `find`, `insert` | Atomic notification intent enqueue |
 | API | `organizations`, `memberships`, `roles` | `find` | Required for Phase E1 `OrganizationContext` & RBAC (add write actions only when management endpoints ship) |
-| OTP / Notification worker (`AUTH_WORKER_MONGODB_URI`) | `users` | `find`, `insert` | Unchanged |
-| Worker | `auth_otp_active_challenges`, `auth_otp_delivery_outbox` | `find`, `update` | Unchanged |
-| Worker | `auth_contact_change_challenges` | `find` | Verifies `completed_at` before sending notifications |
-| Worker | `notification_outbox` | `find`, `update` | Claims leases and marks terminal delivery status |
-| Worker | `auth_rate_limits` | `find`, `insert`, `update` | Required for `SmsDeliveryGuard` hourly/daily/global quotas |
-| Worker | `auth_audit_events` | `insert` | Unchanged |
+| OTP worker (`AUTH_WORKER_MONGODB_URI`) | `users` | `find`, `insert` | Unchanged |
+| OTP worker | `auth_otp_active_challenges`, `auth_otp_delivery_outbox` | `find`, `update` | Unchanged |
+| Notification worker (`NOTIFICATION_WORKER_MONGODB_URI`) | `auth_contact_change_challenges` | `find` | Verifies completion before sending notices |
+| Notification worker | `notification_outbox` | `find`, `update` | Claims leases and marks terminal delivery status |
+| Notification worker, when processing SMS | `auth_rate_limits` | `find`, `insert`, `update` | Required for `SmsDeliveryGuard` quotas |
+| OTP and notification workers | `auth_audit_events` | `insert` | Sanitized delivery audit events |
 | Migration operator (`MONGODB_MIGRATION_URI`) | Database + V6 collections | `listCollections`, `createCollection`, `listIndexes`, `collMod`, `createIndex`, plus `find`/`insert`/`update` on `opv_schema_versions` and `find`/`update` on `users` | Temporary; revoke after V6 migration completes |

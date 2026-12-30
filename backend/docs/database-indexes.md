@@ -70,6 +70,13 @@ provide stricter application validation. Cross-collection constraints (for
 example, role and membership organization equality) are enforced by
 repositories, not MongoDB JSON Schema.
 
+The current consolidated initializer is schema v6. V1-V6 are applied together
+by `scripts.initialize_database`; the V5-to-V6 transition is covered by the
+dedicated migration rehearsal. V7 through V10 are separate sequential
+migrations for organization idempotency, invitations, agent-builder data and
+persistent knowledge. The communication pilot uses V6 only; it does not
+silently apply or downgrade later schema versions.
+
 ## Applying initialization
 
 Application startup never creates collections, applies validators, or modifies
