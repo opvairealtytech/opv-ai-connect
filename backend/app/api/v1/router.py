@@ -1,7 +1,14 @@
 from fastapi import APIRouter
 from pydantic import BaseModel
 
-from app.api.v1 import agents, auth, health, organization_members, organizations
+from app.api.v1 import (
+    agents,
+    auth,
+    health,
+    organization_members,
+    organizations,
+    webhooks,
+)
 
 router = APIRouter()
 router.include_router(health.router)
@@ -22,6 +29,7 @@ for group in (
     organizations.router,
     organization_members.router,
     agents.router,
+    webhooks.router,
 ):
     router.include_router(
         group,

@@ -150,6 +150,29 @@ def test_auth_cors_allows_credentialed_post_and_csrf_header(
     assert "x-csrf-token" in response.headers["access-control-allow-headers"].lower()
 
 
+@pytest.mark.parametrize("origin", [ORIGIN, "https://untrusted.invalid"])
+def test_agent_put_cors_preflight(client: TestClient, origin: str) -> None:
+    response = client.options(
+        "/api/v1/organizations/507f1f77bcf86cd799439011/agents/507f1f77bcf86cd799439012",
+        headers={
+            "Origin": origin,
+            "Access-Control-Request-Method": "PUT",
+            "Access-Control-Request-Headers": "authorization,content-type",
+        },
+    )
+    if origin == ORIGIN:
+        assert response.status_code == 200
+        assert response.headers["access-control-allow-origin"] == ORIGIN
+        assert response.headers["access-control-allow-credentials"] == "true"
+        assert "PUT" in response.headers["access-control-allow-methods"]
+        assert "authorization" in (
+            response.headers["access-control-allow-headers"].lower()
+        )
+    else:
+        assert response.status_code == 400
+        assert "access-control-allow-origin" not in response.headers
+
+
 def test_login_request_has_uniform_public_response_contract() -> None:
     api = create_app(
         Settings(
