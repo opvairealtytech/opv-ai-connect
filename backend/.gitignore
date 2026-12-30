@@ -6,6 +6,8 @@ venv/
 *.env.*
 !.env.example
 !.env.worker.example
+!.env.notification-worker.example
+!.env.invitation-worker.example
 !.env.migration.example
 !.env.migration.rehearsal.example
 !.env.cleanup.example

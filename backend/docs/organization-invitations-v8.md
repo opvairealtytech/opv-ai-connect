@@ -1,10 +1,11 @@
 # Phase E1.2 organization invitations and team management
 
-V8 follows V7. Deploy the schema before enabling these handlers or workers.
-This is an unapplied schema proposal. Existing experimental invitation records
-without role_digest, generation or invited_by need separate operator review.
-There is no automatic backfill. Serialize migration runs. V6 rejects newer
-versions and V7 skips them before DDL.
+V8 follows V7. The additive migration is implemented in
+`app.db.migration_v8`; deploy and verify the schema before enabling these
+handlers or workers. Existing experimental invitation records without
+role_digest, generation or invited_by need separate operator review. There is
+no automatic backfill. Serialize migration runs. V6 rejects newer versions and
+V7 skips them before DDL.
 
 ## Database identities and exact actions
 
@@ -178,25 +179,29 @@ $env:OPV_LOCAL_RS_URI = 'mongodb://127.0.0.1:27017/?replicaSet=rs0&directConnect
 
 ## Invitation worker
 
-Use an ignored .env.invitation-worker or process settings. Set ENVIRONMENT=testing,
-AUTH_ENABLED=true, AUTH_EMAIL_PROVIDER=mock, AUTH_SMS_PROVIDER=mock,
-MONGODB_ENABLED=true, MONGODB_DATABASE and INVITATION_WORKER_MONGODB_URI
-for a dedicated TLS-enabled test replica set. The application connection
-requires certificate verification. The plaintext Docker fixture works through
-the test harness only. Supply AUTH_DELIVERY_ENCRYPTION_KEY matching the test
-API Fernet key and independent test-only AUTH_JWT_SECRET and AUTH_OTP_SECRET
-values of at least 32 characters for settings validation. Never reuse deployed
-signing secrets. The launcher rejects other environments and email providers.
+Use the ignored `.env.invitation-worker` or protected process settings, based
+on `.env.invitation-worker.example`. The default `INVITATION_EMAIL_PROVIDER`
+is `mock`. Keep this provider for ordinary development and automated tests.
+The worker uses its separate `INVITATION_WORKER_MONGODB_URI` identity and the
+same test-only `AUTH_DELIVERY_ENCRYPTION_KEY` as the API. Its database
+connection requires certificate verification. Never reuse deployed signing
+secrets. See [Resend transactional email](transactional-email.md) for the
+worker-only Resend key, exact allowlist, separate one-shot mode and support
+address requirements.
 
 ~~~powershell
 & $python -m scripts.invitation_worker --once
 & $python -m scripts.invitation_worker
 ~~~
 
-The first command polls once. Stop the continuous worker with Ctrl+C.
-Mock delivery stays in memory. No production provider is wired.
-Monitor counts by status, expired processing leases and the sanitized
-organization.invitation_delivery_pending, _sent and _failed audit actions.
+The first command polls once. Stop the continuous mock worker with Ctrl+C.
+In development/testing, Resend is restricted to `--resend-once`, a hidden
+opaque delivery-ID prompt, a configured single-recipient allowlist and explicit
+typed confirmation. A production/staging Resend worker requires an explicit
+provider selection and worker-only key; the default remains mock. The provider
+is email-only and does not send SMS. Monitor counts by status, expired
+processing leases and the sanitized
+`organization.invitation_delivery_pending`, `_sent` and `_failed` audit actions.
 Avoid logging documents, ciphertext, recipient details, tokens or provider errors.
 
 Invitations expire after seven days. Resend rotates the token, increments
@@ -207,9 +212,12 @@ Suspended or removed memberships cannot be reactivated by accepting a token.
 
 Workers claim a five-minute lease and allow up to five provider attempts with
 a 30-second timeout and delays of 30, 60, 120 and 240 seconds. Expired leases
-are reclaimable. Terminal jobs clear both ciphertext fields. Investigate failed
-jobs before issuing a fresh invitation or authorized resend. Never reset attempts
-or replay stored payloads manually. Cancellation and rotation invalidate queued
-generations. A send already handed to a provider cannot be recalled. Any future
-provider must deduplicate delivery IDs across restarts because a crash after
-provider acceptance can precede the MongoDB completion transaction.
+are reclaimable. Terminal jobs clear both ciphertext fields. Rendered subject,
+text, HTML, and reply-to are encrypted at enqueue time and reused unchanged on
+retry. Resend submissions stop after the 23-hour safety window within its
+24-hour idempotency retention. Investigate failed jobs before issuing a fresh
+invitation or authorized resend. Never reset attempts or replay stored payloads
+manually. Cancellation and rotation invalidate queued generations. A send
+already handed to a provider cannot be recalled. Resend deduplicates by the
+stable opaque delivery ID; a crash after provider acceptance can precede the
+MongoDB completion transaction.

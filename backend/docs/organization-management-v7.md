@@ -1,22 +1,24 @@
-# Organization management proposed schema V7
+# Organization management schema V7
 
-The applied schema V6 migration is unchanged.
+The applied schema V6 migration is unchanged. The additive V7 migration is
+implemented in `app.db.migration_v7` and advances the shared schema marker
+from V6 to V7.
 
 Organization creation currently uses the existing `organizations`, `roles`,
 `memberships`, and `audit_logs` collections plus a
 `organization_creation_requests` collection for durable create idempotency.
-The collection should be deployed only by a future unapplied V7 migration after
-review.
+Apply it only after review using the V7 migration procedure; do not use the
+V6 initializer to migrate a database already marked V7 or later.
 
-Proposed V7 additions:
+V7 additions:
 
 - `organization_creation_requests` validator requiring `actor_user_id`,
   `idempotency_key`, `payload_hash`, `organization_id`, and `created_at`.
 - Unique compound index
   `{actor_user_id: 1, idempotency_key: 1}` on
   `organization_creation_requests`.
-- Index `{organization_id: 1, user_id: 1, status: 1}` on `memberships` if not
-  already equivalent.
+
+V7 does not add or modify a `memberships` index.
 
 MongoDB transactions require a replica set or sharded deployment and a database
 role that can read and write all collections used by initialization:

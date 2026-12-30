@@ -119,6 +119,11 @@ class AuthOtpDeliveryDocument(MongoDocument):
     lease_until: UTCDateTime | None = None
     lease_token: str | None = Field(default=None, max_length=64)
     delivered_at: UTCDateTime | None = None
+    provider_reference: str | None = Field(default=None, max_length=128)
+    provider_status: str | None = Field(default=None, max_length=32)
+    provider_event_id: str | None = Field(default=None, max_length=128)
+    provider_event_at: UTCDateTime | None = None
+    provider_event_rank: int = Field(default=0, ge=0)
     last_error_code: OtpDeliveryErrorCode | None = None
     created_at: UTCDateTime
     updated_at: UTCDateTime

@@ -1,4 +1,4 @@
-import asyncio
+import re
 import secrets
 from datetime import timedelta
 
@@ -8,6 +8,7 @@ from pymongo.asynchronous.client_session import AsyncClientSession
 
 from app.db.base import utc_now
 from app.db.repository import Database
+from app.integrations.delivery import DeliveryOutcome, can_send, submit_with_reference
 from app.modules.auth.delivery_crypto import OtpDeliveryCipher
 from app.modules.memberships.invitation_service import (
     audit,
@@ -18,6 +19,11 @@ from app.modules.memberships.invitation_service import (
 from app.modules.memberships.invitations_models import (
     InvitationOutboxDocument,
     OrganizationInvitationDocument,
+)
+from app.modules.notifications.email_templates import (
+    decode_email_payload,
+    invitation_acceptance_url,
+    invitation_email,
 )
 from app.modules.notifications.providers import NotificationProvider
 
@@ -30,23 +36,29 @@ class InvitationWorker:
         provider: NotificationProvider,
         *,
         frontend_origin: str = "http://127.0.0.1:5173",
+        support_email: str | None = None,
     ) -> None:
         self._db = database
         self._collection = database["organization_invitation_outbox"]
         self._cipher = cipher
         self._provider = provider
         self._frontend_origin = frontend_origin
+        self._support_email = support_email
 
-    async def process_once(self) -> bool:
+    async def process_once(self, *, delivery_id: str | None = None) -> bool:
         now = utc_now()
         lease = secrets.token_hex(24)
+        query: dict[str, object] = {
+            "$or": [
+                {"status": "pending", "available_at": {"$lte": now}},
+                {"status": "processing", "lease_until": {"$lte": now}},
+            ]
+        }
+        if delivery_id is not None:
+            query["delivery_id"] = delivery_id
+            query["channel"] = "email"
         document = await self._collection.find_one_and_update(
-            {
-                "$or": [
-                    {"status": "pending", "available_at": {"$lte": now}},
-                    {"status": "processing", "lease_until": {"$lte": now}},
-                ]
-            },
+            query,
             {
                 "$set": {
                     "status": "processing",
@@ -126,6 +138,11 @@ class InvitationWorker:
         await transaction(self._db, finish)
         return True
 
+    async def process_resend_once(self, delivery_id: str) -> bool:
+        if re.fullmatch(r"[A-Za-z0-9_-]{32,64}", delivery_id) is None:
+            return False
+        return await self.process_once(delivery_id=delivery_id)
+
     async def _deliver(
         self, job: InvitationOutboxDocument, invitation: OrganizationInvitationDocument
     ) -> str:
@@ -140,24 +157,45 @@ class InvitationWorker:
 
         try:
             recipient = decrypt(job.encrypted_recipient, "recipient")
-            message = decrypt(job.encrypted_message, "message")
+            stored_message = decrypt(job.encrypted_message, "message")
         except Exception:
             return "failed"
         prefix = "Organization invitation token: "
-        if (
-            recipient.casefold() != invitation.normalized_email
-            or not message.startswith(prefix)
-            or invitation_token_digest(message[len(prefix) :])
-            != invitation.token_digest
-        ):
+        if recipient.casefold() != invitation.normalized_email:
             return "failed"
-        if not await self._collection.find_one(
-            {
-                "_id": job.id,
-                "status": "processing",
-                "lease_token": job.lease_token,
-                "lease_until": {"$gt": utc_now() + timedelta(seconds=30)},
-            }
+        if stored_message.startswith(prefix):
+            token = stored_message[len(prefix) :]
+            link = invitation_acceptance_url(
+                origin=self._frontend_origin,
+                organization_id=str(job.organization_id),
+                invitation_id=str(invitation.id),
+                token=token,
+            )
+            email = invitation_email(
+                link=link,
+                expires_at=invitation.expires_at,
+                support_email=self._support_email,
+            )
+        else:
+            decoded = decode_email_payload(
+                stored_message,
+                event="organization_invitation",
+                metadata_keys=frozenset({"token", "link"}),
+            )
+            if decoded is None:
+                return "failed"
+            email, metadata = decoded
+            token = metadata["token"]
+            link = metadata["link"]
+        expected_link = invitation_acceptance_url(
+            origin=self._frontend_origin,
+            organization_id=str(job.organization_id),
+            invitation_id=str(invitation.id),
+            token=token,
+        )
+        if (
+            invitation_token_digest(token) != invitation.token_digest
+            or link != expected_link
         ):
             return "failed"
         if (
@@ -178,16 +216,47 @@ class InvitationWorker:
             or job.expires_at <= utc_now()
         ):
             return "failed"
-        # Fragments stay out of the HTTP request target and server access logs.
-        message = (
-            f"{self._frontend_origin}/accept-invitation#organization_id={job.organization_id}"
-            f"&invitation_id={invitation.id}&token={message[len(prefix) :]}"
+        message = link
+        if not await self._collection.find_one(
+            {
+                "_id": job.id,
+                "status": "processing",
+                "lease_token": job.lease_token,
+                "expires_at": {"$gt": utc_now()},
+                "lease_until": {"$gt": utc_now() + timedelta(seconds=30)},
+            }
+        ):
+            return "failed"
+        if not can_send(job.lease_until, min(job.expires_at, invitation.expires_at)):
+            return "failed"
+        outcome, provider_reference = await submit_with_reference(
+            self._provider.send(
+                "email",
+                recipient,
+                message,
+                idempotency_key=job.delivery_id,
+                email=email,
+                logical_created_at=job.created_at,
+                expires_at=min(job.expires_at, invitation.expires_at),
+            ),
+            sms=False,
         )
-        try:
-            async with asyncio.timeout(30):
-                await self._provider.send(
-                    "email", recipient, message, idempotency_key=job.delivery_id
+        if outcome is DeliveryOutcome.ACCEPTED:
+            if provider_reference is not None:
+                await self._collection.update_one(
+                    {"_id": job.id, "lease_token": job.lease_token},
+                    {
+                        "$set": {
+                            "provider_reference": str(provider_reference),
+                            "provider_status": "accepted",
+                            "provider_event_rank": 10,
+                            "updated_at": utc_now(),
+                        }
+                    },
                 )
-        except Exception:
-            return "pending" if job.attempts < 5 else "failed"
-        return "sent"
+            return "sent"
+        return (
+            "pending"
+            if outcome is DeliveryOutcome.RETRYABLE and job.attempts < 5
+            else "failed"
+        )

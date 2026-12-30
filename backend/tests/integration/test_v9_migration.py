@@ -76,8 +76,8 @@ async def test_preserves_v8(api: Any) -> None:
         expires_at=utc_now() + timedelta(hours=1),
     )
     before = await snapshot(db)
-    assert len(before) == 18
-    assert sum(len(row[1]) for row in before.values()) == 66
+    assert len(before) == 19
+    assert sum(len(row[1]) for row in before.values()) == 69
     print("V8 synthetic record count", sum(len(row[2]) for row in before.values()))
     for name in (
         "users",
@@ -257,7 +257,7 @@ async def test_runner_round_trip(rs_db: Any) -> None:
     apply = ["--apply", "--database", name, "--confirm-target", name]
     await asyncio.to_thread(main, apply)
     after = await snapshot(rs_db)
-    assert len(after) == 22 and after["opv_schema_versions"][2][0]["version"] == 9
+    assert len(after) == 23 and after["opv_schema_versions"][2][0]["version"] == 9
     await asyncio.to_thread(main, apply)
     assert await snapshot(rs_db) == after
 

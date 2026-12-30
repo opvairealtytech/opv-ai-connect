@@ -201,7 +201,7 @@ class PublishedAgentLoader:
         state = await runtime_v9_state(self._db)
         if (
             type(state["version"]) is not int
-            or state["version"] not in (9, 10)
+            or state["version"] < 9
             or state["missing"]
         ):
             raise RuntimeUnavailable()
@@ -227,7 +227,7 @@ class PublishedAgentLoader:
             raise RuntimeUnavailable()
         pins = version.configuration.knowledge_revisions
         if pins and (
-            state["version"] != 10
+            state["version"] < 10
             or not await MongoKnowledgeRepository(self._db).eligible(str(org), pins)
         ):
             raise RuntimeUnavailable()

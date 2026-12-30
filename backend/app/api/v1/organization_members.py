@@ -38,6 +38,11 @@ from app.modules.memberships.invitations_schemas import (
     MemberRoleUpdate,
 )
 from app.modules.memberships.models import MembershipDocument, MembershipStatus
+from app.modules.notifications.email_templates import (
+    encode_email_payload,
+    invitation_acceptance_url,
+    invitation_email,
+)
 from app.modules.organizations.models import OrganizationStatus
 
 router = APIRouter(prefix="/organizations", tags=["Organization members"])
@@ -98,12 +103,33 @@ async def invite_member(
         value=str(data.email),
     )
     token = secrets.token_urlsafe(32)
+    invitation_id = ObjectId()
+    origin = (
+        request.app.state.settings.cors_origins[0]
+        if request.app.state.settings.cors_origins
+        else "http://127.0.0.1:5173"
+    )
+    link = invitation_acceptance_url(
+        origin=origin,
+        organization_id=str(authorized.organization.id),
+        invitation_id=str(invitation_id),
+        token=token,
+    )
+    email = invitation_email(
+        link=link,
+        expires_at=now + timedelta(days=7),
+        support_email=request.app.state.settings.transactional_support_email,
+    )
     message = cipher.encrypt(
         kind="identity",
         challenge_id=delivery_id,
         channel="email",
         purpose="organization_invitation_message",
-        value=f"Organization invitation token: {token}",
+        value=encode_email_payload(
+            email,
+            event="organization_invitation",
+            metadata={"token": token, "link": link},
+        ),
     )
     invitation = await create_invitation(
         database,
@@ -116,6 +142,7 @@ async def invite_member(
         token=token,
         delivery_id=delivery_id,
         now=now,
+        invitation_id=invitation_id,
     )
     return invitation
 
@@ -206,6 +233,22 @@ async def resend_invitation(
     cipher = _invitation_cipher(request)
     token = secrets.token_urlsafe(32)
     delivery_id = secrets.token_urlsafe(24)
+    origin = (
+        request.app.state.settings.cors_origins[0]
+        if request.app.state.settings.cors_origins
+        else "http://127.0.0.1:5173"
+    )
+    link = invitation_acceptance_url(
+        origin=origin,
+        organization_id=str(authorized.organization.id),
+        invitation_id=str(invitation_id_object),
+        token=token,
+    )
+    email = invitation_email(
+        link=link,
+        expires_at=cast(datetime, invitation["expires_at"]),
+        support_email=request.app.state.settings.transactional_support_email,
+    )
     recipient = cipher.encrypt(
         kind="identity",
         challenge_id=delivery_id,
@@ -218,7 +261,11 @@ async def resend_invitation(
         challenge_id=delivery_id,
         channel="email",
         purpose="organization_invitation_message",
-        value=f"Organization invitation token: {token}",
+        value=encode_email_payload(
+            email,
+            event="organization_invitation",
+            metadata={"token": token, "link": link},
+        ),
     )
     outbox = InvitationOutboxDocument(
         invited_by=cast(MongoObjectId, invitation["invited_by"]),

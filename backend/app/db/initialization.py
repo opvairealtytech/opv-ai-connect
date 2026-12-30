@@ -571,6 +571,11 @@ COLLECTION_VALIDATORS: dict[str, dict[str, object]] = {
                 "lease_until": NULLABLE_DATE,
                 "lease_token": NULLABLE_STRING,
                 "delivered_at": NULLABLE_DATE,
+                "provider_reference": NULLABLE_STRING,
+                "provider_status": NULLABLE_STRING,
+                "provider_event_id": NULLABLE_STRING,
+                "provider_event_at": {"bsonType": ["date", "null"]},
+                "provider_event_rank": {"bsonType": ["int", "long"]},
                 "last_error_code": {
                     "bsonType": ["string", "null"],
                     "enum": [
@@ -694,6 +699,44 @@ COLLECTION_VALIDATORS: dict[str, dict[str, object]] = {
                 "lease_token": NULLABLE_STRING,
                 "created_at": UTC_DATE,
                 "updated_at": UTC_DATE,
+                "provider_reference": NULLABLE_STRING,
+                "provider_status": NULLABLE_STRING,
+                "provider_event_id": NULLABLE_STRING,
+                "provider_event_at": {"bsonType": ["date", "null"]},
+                "provider_event_rank": {"bsonType": ["int", "long"]},
+            },
+            "additionalProperties": False,
+        }
+    },
+    "provider_webhook_events": {
+        "$jsonSchema": {
+            "bsonType": "object",
+            "required": [
+                "_id",
+                "provider",
+                "event_id",
+                "event_type",
+                "provider_reference",
+                "payload_digest",
+                "event_at",
+                "received_at",
+            ],
+            "properties": {
+                "_id": OBJECT_ID,
+                "provider": {"bsonType": "string", "enum": ["resend"]},
+                "event_id": {"bsonType": "string", "minLength": 1, "maxLength": 128},
+                "event_type": {"bsonType": "string", "minLength": 1, "maxLength": 32},
+                "provider_reference": {
+                    "bsonType": "string",
+                    "minLength": 1,
+                    "maxLength": 128,
+                },
+                "payload_digest": {
+                    "bsonType": "string",
+                    "pattern": "^[a-fA-F0-9]{64}$",
+                },
+                "event_at": UTC_DATE,
+                "received_at": UTC_DATE,
             },
             "additionalProperties": False,
         }
@@ -1078,6 +1121,19 @@ INDEX_DEFINITIONS = (
         (("expires_at", ASCENDING),),
         False,
         0,
+    ),
+    IndexDefinition(
+        "provider_webhook_events",
+        "provider_webhook_events_provider_event_uq",
+        (("provider", ASCENDING), ("event_id", ASCENDING)),
+        True,
+    ),
+    IndexDefinition(
+        "provider_webhook_events",
+        "provider_webhook_events_received_ttl",
+        (("received_at", ASCENDING),),
+        False,
+        30 * 24 * 60 * 60,
     ),
 )
 

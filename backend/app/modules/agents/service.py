@@ -57,7 +57,7 @@ async def _validate_selection(
     if not pins:
         return
     marker = await database[SCHEMA_VERSION_COLLECTION].find_one(
-        {"_id": SCHEMA_KEY, "version": 10}, session=session
+        {"_id": SCHEMA_KEY, "version": {"$gte": 10}}, session=session
     )
     if not marker or not await MongoKnowledgeRepository(database).eligible(
         str(org), pins, session

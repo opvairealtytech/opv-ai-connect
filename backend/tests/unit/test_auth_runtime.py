@@ -959,6 +959,12 @@ async def test_refresh_token_reuse_revokes_session(
     audit = AsyncMock()
     monkeypatch.setattr(service, "_audit_event", audit)
 
+    from tests.unit.test_contact_change_workflow import _FakeTxnSession
+
+    txn = _FakeTxnSession()
+    monkeypatch.setattr(
+        database, "client", SimpleNamespace(start_session=lambda: txn), raising=False
+    )
     with pytest.raises(HTTPException) as error:
         await service.refresh(
             refresh,
@@ -967,7 +973,14 @@ async def test_refresh_token_reuse_revokes_session(
         )
 
     assert error.value.status_code == 401
-    revoke.assert_awaited_once_with(session_id, reason="refresh_reuse")
+    revoke.assert_awaited_once_with(
+        session_id, reason="refresh_reuse", user_id=user.id, session=txn
+    )
+    intent = database["notification_outbox"].insert_one
+    intent.assert_awaited_once()
+    assert intent.await_args is not None and audit.await_args is not None
+    assert intent.await_args.kwargs["session"] is txn
+    assert audit.await_args.kwargs["session"] is txn
     audit_call = audit.await_args
     assert audit_call is not None
     assert audit_call.kwargs["event_type"] is (
@@ -1312,6 +1325,7 @@ async def test_login_delivery_provider_failure_is_durably_retried(
         "begin_delivery_attempt",
         AsyncMock(return_value=delivery.model_copy(update={"delivery_attempts": 1})),
     )
+    monkeypatch.setattr(worker._outbox, "authorize_send", AsyncMock(return_value=True))
     retry = AsyncMock(return_value=True)
     monkeypatch.setattr(worker._outbox, "retry", retry)
     monkeypatch.setattr(worker._users, "get", AsyncMock(return_value=user))
