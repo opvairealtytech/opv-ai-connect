@@ -11,13 +11,16 @@ import {
   ShieldCheck,
 } from "lucide-react";
 import { GoogleSignInButton } from "./google-sign-in-button";
+import { checkRegistrationEmail, verifyRegistrationOtp } from "./auth-api";
 import { useAppDispatch, useAppSelector } from "@/lib/redux/hooks";
 import {
+  changeRegistrationEmail,
+  changeRegistrationPhone,
   requestRegistrationOtp,
   requestRegistrationPhoneOtp,
   setAuthFlow,
+  setRegistrationToken,
   signOut,
-  verifyRegistrationEmailOtp,
   verifyRegistrationPhoneOtp,
 } from "@/lib/redux/auth-slice";
 import "./auth.css";
@@ -57,6 +60,11 @@ export function RegistrationWizard() {
   const [receiveUpdates, setReceiveUpdates] = useState(false);
   const [acceptTerms, setAcceptTerms] = useState(false);
   const [code, setCode] = useState("");
+  const [editingEmail, setEditingEmail] = useState(false);
+  const [editingPhone, setEditingPhone] = useState(false);
+  const [resendSeconds, setResendSeconds] = useState(0);
+  const [eligibilityError, setEligibilityError] = useState<string | null>(null);
+  const [emailChallengeId, setEmailChallengeId] = useState("");
   const selectedCountry =
     countries.find((country) => country.code === countryCode) ?? countries[0];
   const fullPhone = `${selectedCountry.dialCode}${phone.replace(/\D/g, "")}`;
@@ -72,8 +80,34 @@ export function RegistrationWizard() {
     if (user?.onboardingStatus === "completed") router.replace("/dashboard");
   }, [router, user]);
 
+  useEffect(() => {
+    if (resendSeconds <= 0) return;
+    const timer = window.setTimeout(
+      () => setResendSeconds((seconds) => seconds - 1),
+      1000,
+    );
+    return () => window.clearTimeout(timer);
+  }, [resendSeconds]);
+
   async function submitDetails(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    setEligibilityError(null);
+    try {
+      const eligible = await checkRegistrationEmail(companyEmail.trim());
+      if (!eligible) {
+        setEligibilityError(
+          "This email already belongs to an account. Log in to continue.",
+        );
+        return;
+      }
+    } catch (checkError) {
+      setEligibilityError(
+        checkError instanceof Error
+          ? checkError.message
+          : "Could not check email eligibility.",
+      );
+      return;
+    }
     const result = await dispatch(
       requestRegistrationOtp({
         email: companyEmail.trim(),
@@ -81,31 +115,85 @@ export function RegistrationWizard() {
         last_name: lastName.trim(),
         country_code: countryCode,
         company_website: companyWebsite.trim(),
-        phone_number: fullPhone,
         marketing_consent: receiveUpdates,
         terms_accepted: true,
       }),
     );
     if (requestRegistrationOtp.fulfilled.match(result)) {
+      setEmailChallengeId(result.payload);
       setCode("");
       setStep("email-code");
+      setResendSeconds(60);
     }
   }
 
   async function submitEmailCode(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    const result = await dispatch(verifyRegistrationEmailOtp(code.trim()));
-    if (verifyRegistrationEmailOtp.fulfilled.match(result)) {
+    try {
+      const token = await verifyRegistrationOtp(emailChallengeId, code.trim());
+      dispatch(setRegistrationToken(token));
       setCode("");
       setStep("phone");
+    } catch {
+      return;
     }
   }
 
   async function sendPhoneCode() {
-    const result = await dispatch(requestRegistrationPhoneOtp());
+    const result = await dispatch(
+      requestRegistrationPhoneOtp({
+        countryCode,
+        phoneNumber: fullPhone,
+      }),
+    );
     if (requestRegistrationPhoneOtp.fulfilled.match(result)) {
       setCode("");
       setStep("phone-code");
+      setResendSeconds(60);
+    }
+  }
+
+  async function submitChangedEmail(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const result = await dispatch(changeRegistrationEmail(companyEmail.trim()));
+    if (changeRegistrationEmail.fulfilled.match(result)) {
+      setEmailChallengeId(result.payload);
+      setEditingEmail(false);
+      setCode("");
+    }
+  }
+
+  async function submitChangedPhone(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const result = await dispatch(
+      changeRegistrationPhone({
+        countryCode,
+        phoneNumber: fullPhone,
+      }),
+    );
+    if (changeRegistrationPhone.fulfilled.match(result)) {
+      setEditingPhone(false);
+      setCode("");
+      setStep("phone-code");
+    }
+  }
+
+  async function resendEmailCode() {
+    const result = await dispatch(
+      requestRegistrationOtp({
+        email: companyEmail.trim(),
+        first_name: firstName.trim(),
+        last_name: lastName.trim(),
+        country_code: countryCode,
+        company_website: companyWebsite.trim(),
+        marketing_consent: receiveUpdates,
+        terms_accepted: true,
+      }),
+    );
+    if (requestRegistrationOtp.fulfilled.match(result)) {
+      setEmailChallengeId(result.payload);
+      setCode("");
+      setResendSeconds(60);
     }
   }
 
@@ -249,30 +337,6 @@ export function RegistrationWizard() {
                   type="url"
                   value={companyWebsite}
                 />
-                <label htmlFor="phone-number">Mobile number</label>
-                <div className="phone-number-field">
-                  <select
-                    aria-label="Country calling code"
-                    id="phone-country"
-                    onChange={(event) => setCountryCode(event.target.value)}
-                    value={countryCode}
-                  >
-                    {countries.map((country) => (
-                      <option key={country.code} value={country.code}>
-                        {country.dialCode}
-                      </option>
-                    ))}
-                  </select>
-                  <input
-                    autoComplete="tel-national"
-                    id="phone-number"
-                    onChange={(event) => setPhone(event.target.value)}
-                    placeholder="Enter phone number"
-                    required
-                    type="tel"
-                    value={phone}
-                  />
-                </div>
                 <label className="auth-checkbox">
                   <input
                     checked={receiveUpdates}
@@ -302,12 +366,17 @@ export function RegistrationWizard() {
                     {error}
                   </p>
                 )}
+                {eligibilityError && (
+                  <p className="auth-error" role="alert">
+                    {eligibilityError} <Link href="/login">Log in</Link>
+                  </p>
+                )}
                 <button
                   className="auth-button auth-button--primary"
                   disabled={isBusy || !acceptTerms}
                   type="submit"
                 >
-                  {isBusy ? "Requesting verification…" : "Continue"}
+                  {isBusy ? "Creating account…" : "Sign up"}
                   <ArrowRight aria-hidden="true" size={17} />
                 </button>
               </form>
@@ -350,7 +419,7 @@ export function RegistrationWizard() {
                 )}
                 <button
                   className="auth-button auth-button--primary"
-                  disabled={isBusy}
+                  disabled={code.length !== 6}
                   type="submit"
                 >
                   {isBusy ? "Verifying…" : "Verify email"}
@@ -359,22 +428,93 @@ export function RegistrationWizard() {
               </form>
               <button
                 className="auth-text-button"
-                onClick={() => setStep("details")}
+                disabled={isBusy || resendSeconds > 0}
+                onClick={() => void resendEmailCode()}
                 type="button"
               >
-                Change registration details
+                {resendSeconds > 0
+                  ? `Resend in ${resendSeconds}s`
+                  : "Resend email code"}
               </button>
+              {editingEmail ? (
+                <form className="auth-form" onSubmit={submitChangedEmail}>
+                  <label htmlFor="change-company-email">
+                    Correct company email
+                  </label>
+                  <input
+                    autoComplete="email"
+                    id="change-company-email"
+                    onChange={(event) => setCompanyEmail(event.target.value)}
+                    required
+                    type="email"
+                    value={companyEmail}
+                  />
+                  {error && (
+                    <p className="auth-error" role="alert">
+                      {error}
+                    </p>
+                  )}
+                  <button
+                    className="auth-button auth-button--primary"
+                    disabled={code.length !== 6}
+                    type="submit"
+                  >
+                    Send code to corrected email
+                  </button>
+                  <button
+                    className="auth-text-button"
+                    onClick={() => setEditingEmail(false)}
+                    type="button"
+                  >
+                    Cancel
+                  </button>
+                </form>
+              ) : (
+                <button
+                  className="auth-text-button"
+                  onClick={() => setEditingEmail(true)}
+                  type="button"
+                >
+                  Change email
+                </button>
+              )}
             </>
           )}
 
           {currentStep === "phone" && (
             <>
               <p className="auth-eyebrow">PHONE VERIFICATION</p>
-              <h2 id="registration-heading">Verify your mobile number</h2>
+              <h2 id="registration-heading">Enter your mobile number</h2>
               <p className="auth-card__description">
-                We’ll send a one-time code to {fullPhone}. Your email has been
-                verified.
+                We’ll send a one-time code after validating the number. Your
+                email has been verified.
               </p>
+              <label htmlFor="phone-number">Mobile number</label>
+              <div className="phone-number-field">
+                <select
+                  aria-label="Country calling code"
+                  onChange={(event) => setCountryCode(event.target.value)}
+                  value={countryCode}
+                >
+                  {countries.map((country) => (
+                    <option key={country.code} value={country.code}>
+                      {country.dialCode}
+                    </option>
+                  ))}
+                </select>
+                <input
+                  autoComplete="tel-national"
+                  id="phone-number"
+                  inputMode="tel"
+                  onChange={(event) =>
+                    setPhone(event.target.value.replace(/[^\d\s()-]/g, ""))
+                  }
+                  placeholder="Enter phone number"
+                  required
+                  type="tel"
+                  value={phone}
+                />
+              </div>
               {error && (
                 <p className="auth-error" role="alert">
                   {error}
@@ -433,12 +573,67 @@ export function RegistrationWizard() {
               </form>
               <button
                 className="auth-text-button"
-                disabled={isBusy}
+                disabled={isBusy || resendSeconds > 0}
                 onClick={() => void sendPhoneCode()}
                 type="button"
               >
-                Resend code
+                {resendSeconds > 0
+                  ? `Resend in ${resendSeconds}s`
+                  : "Resend code"}
               </button>
+              {editingPhone ? (
+                <form className="auth-form" onSubmit={submitChangedPhone}>
+                  <label htmlFor="change-phone-number">
+                    Correct mobile number
+                  </label>
+                  <div className="phone-number-field">
+                    <select
+                      aria-label="Country calling code"
+                      onChange={(event) => setCountryCode(event.target.value)}
+                      value={countryCode}
+                    >
+                      {countries.map((country) => (
+                        <option key={country.code} value={country.code}>
+                          {country.dialCode}
+                        </option>
+                      ))}
+                    </select>
+                    <input
+                      autoComplete="tel-national"
+                      id="change-phone-number"
+                      inputMode="tel"
+                      onChange={(event) =>
+                        setPhone(event.target.value.replace(/[^\d\s()-]/g, ""))
+                      }
+                      required
+                      type="tel"
+                      value={phone}
+                    />
+                  </div>
+                  <button
+                    className="auth-button auth-button--primary"
+                    disabled={isBusy || phone.replace(/\D/g, "").length < 6}
+                    type="submit"
+                  >
+                    Send code to corrected mobile
+                  </button>
+                  <button
+                    className="auth-text-button"
+                    onClick={() => setEditingPhone(false)}
+                    type="button"
+                  >
+                    Cancel
+                  </button>
+                </form>
+              ) : (
+                <button
+                  className="auth-text-button"
+                  onClick={() => setEditingPhone(true)}
+                  type="button"
+                >
+                  Change mobile number
+                </button>
+              )}
             </>
           )}
 

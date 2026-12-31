@@ -24,6 +24,8 @@ DEFAULT_ROLE_TEMPLATES = (
             "roles.read",
             "roles.manage",
             "audit_logs.read",
+            "knowledge.read",
+            "knowledge.manage",
         ),
     ),
     RoleTemplate(
@@ -38,6 +40,8 @@ DEFAULT_ROLE_TEMPLATES = (
             "roles.read",
             "roles.manage",
             "audit_logs.read",
+            "knowledge.read",
+            "knowledge.manage",
         ),
     ),
     RoleTemplate(
@@ -49,16 +53,18 @@ DEFAULT_ROLE_TEMPLATES = (
             "members.invite",
             "roles.read",
             "audit_logs.read",
+            "knowledge.read",
+            "knowledge.manage",
         ),
     ),
     RoleTemplate(
         RoleName.AGENT,
         "Read organization and member directory information.",
-        ("organization.read", "members.read"),
+        ("organization.read", "members.read", "knowledge.read"),
     ),
     RoleTemplate(
         RoleName.VIEWER,
         "Read organization, member and audit information.",
-        ("organization.read", "members.read", "audit_logs.read"),
+        ("organization.read", "members.read", "audit_logs.read", "knowledge.read"),
     ),
 )

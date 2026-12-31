@@ -1,0 +1,64 @@
+services:
+  dev-runtime-rs:
+    image: mongo:8.0
+    pull_policy: never
+    container_name: opv-dev-runtime-rs
+    entrypoint: ["/bin/bash", "-euc"]
+    command:
+      - |
+        set -o pipefail
+        umask 077
+        chown -R mongodb:mongodb /data/db /data/configdb
+        head -c 756 /dev/urandom | base64 | tr -d '\n' > /run/mongo-secrets/keyfile
+        chown mongodb:mongodb /run/mongo-secrets/keyfile
+        chmod 400 /run/mongo-secrets/keyfile
+        exec gosu mongodb mongod \
+          --replSet rs0 \
+          --bind_ip_all \
+          --port 27017 \
+          --auth \
+          --keyFile /run/mongo-secrets/keyfile \
+          --tlsMode requireTLS \
+          --tlsAllowConnectionsWithoutCertificates \
+          --tlsCertificateKeyFile /run/dev-runtime/server.pem \
+          --tlsCAFile /run/dev-runtime/ca.pem
+    ports:
+      - "127.0.0.1:27020:27017"
+    tmpfs:
+      - /run/mongo-secrets
+    volumes:
+      - runtime-app-data:/data/db
+      - runtime-app-config:/data/configdb
+      - type: bind
+        source: ./.docker/dev-runtime/tls/server.pem
+        target: /run/dev-runtime/server.pem
+        read_only: true
+      - type: bind
+        source: ./.docker/dev-runtime/tls/ca.pem
+        target: /run/dev-runtime/ca.pem
+        read_only: true
+    networks:
+      - dev-runtime
+    healthcheck:
+      test:
+        - CMD
+        - mongosh
+        - --quiet
+        - mongodb://127.0.0.1:27017/?directConnection=true&tls=true&tlsCAFile=/run/dev-runtime/ca.pem
+        - --eval
+        - "db.adminCommand({ ping: 1 }).ok"
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 5s
+    restart: "no"
+
+networks:
+  dev-runtime:
+    driver: bridge
+    driver_opts:
+      com.docker.network.bridge.enable_ip_masquerade: "false"
+
+volumes:
+  runtime-app-data:
+  runtime-app-config:

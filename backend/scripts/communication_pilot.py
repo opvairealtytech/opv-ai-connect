@@ -246,9 +246,13 @@ def _new_credentials() -> dict[str, str]:
     }
 
 
-def _generate_certificates() -> None:
-    _secure_directory(CERT_DIR)
-    paths = (CA_CERT, CA_KEY, SERVER_CERT)
+def _generate_certificates(directory: Path | None = None) -> None:
+    directory = directory or CERT_DIR
+    ca_path = directory / "ca.pem"
+    key_path = directory / "ca.key"
+    server_path = directory / "server.pem"
+    _secure_directory(directory)
+    paths = (ca_path, key_path, server_path)
     present = tuple(path.exists() for path in paths)
     if any(present) and not all(present):
         raise RuntimeError("Pilot TLS files are incomplete; refusing to replace them.")
@@ -256,12 +260,12 @@ def _generate_certificates() -> None:
         for path in paths:
             _secure_file(path)
         try:
-            ca = x509.load_pem_x509_certificate(CA_CERT.read_bytes())
-            server = x509.load_pem_x509_certificate(SERVER_CERT.read_bytes())
+            ca = x509.load_pem_x509_certificate(ca_path.read_bytes())
+            server = x509.load_pem_x509_certificate(server_path.read_bytes())
             ca_private = serialization.load_pem_private_key(
-                CA_KEY.read_bytes(), password=None
+                key_path.read_bytes(), password=None
             )
-            server_bundle = SERVER_CERT.read_bytes()
+            server_bundle = server_path.read_bytes()
             if (
                 server_bundle.count(b"-----BEGIN CERTIFICATE-----") != 1
                 or server_bundle.count(b"-----BEGIN PRIVATE KEY-----") != 1
@@ -370,10 +374,10 @@ def _generate_certificates() -> None:
         serialization.PrivateFormat.PKCS8,
         serialization.NoEncryption(),
     )
-    _write_private(CA_KEY, ca_key_bytes)
-    _write_private(CA_CERT, ca_cert.public_bytes(serialization.Encoding.PEM))
+    _write_private(key_path, ca_key_bytes)
+    _write_private(ca_path, ca_cert.public_bytes(serialization.Encoding.PEM))
     _write_private(
-        SERVER_CERT,
+        server_path,
         server_cert.public_bytes(serialization.Encoding.PEM) + server_key_bytes,
     )
 

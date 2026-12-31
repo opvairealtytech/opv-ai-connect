@@ -98,6 +98,13 @@ class Settings(BaseSettings):
         ge=30,
         le=3600,
     )
+    knowledge_blob_encryption_key: SecretStr | None = Field(
+        default=None,
+        exclude=True,
+        repr=False,
+    )
+    knowledge_blob_storage_dir: str = Field(default=".knowledge-blobs", min_length=1)
+    knowledge_job_ttl_days: int = Field(default=30, ge=1, le=365)
 
     @field_validator("auth_sms_allowed_countries")
     @classmethod
@@ -115,7 +122,7 @@ class Settings(BaseSettings):
                 normalized.append(code)
         return tuple(normalized)
 
-    @field_validator("auth_delivery_encryption_key")
+    @field_validator("auth_delivery_encryption_key", "knowledge_blob_encryption_key")
     @classmethod
     def validate_delivery_encryption_key(
         cls, key: SecretStr | None
@@ -124,9 +131,7 @@ class Settings(BaseSettings):
             try:
                 Fernet(key.get_secret_value().encode("ascii"))
             except (UnicodeEncodeError, ValueError):
-                raise ValueError(
-                    "AUTH_DELIVERY_ENCRYPTION_KEY must be a valid Fernet key"
-                ) from None
+                raise ValueError("Encryption key must be a valid Fernet key") from None
         return key
 
     @field_validator("cors_origins")

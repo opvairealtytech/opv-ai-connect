@@ -28,8 +28,13 @@ from app.modules.auth.schemas import (
     LoginHistoryResponse,
     LoginOtpRequest,
     OtpAcceptedResponse,
+    RegistrationEligibilityRequest,
+    RegistrationEligibilityResponse,
+    RegistrationEmailChangeRequest,
     RegistrationOtpRequest,
+    RegistrationPhoneChangeRequest,
     RegistrationPhoneOtpRequest,
+    RegistrationStatusResponse,
     SessionListResponse,
     SessionResponse,
     StepUpOtpRequest,
@@ -157,6 +162,18 @@ def _token_response(
 
 
 @router.post(
+    "/register/check-email",
+    response_model=RegistrationEligibilityResponse,
+)
+async def check_registration_email(
+    payload: RegistrationEligibilityRequest,
+    service: Annotated[AuthService, Depends(get_auth_service)],
+) -> RegistrationEligibilityResponse:
+    eligible = await service.check_registration_email(str(payload.email))
+    return RegistrationEligibilityResponse(eligible=eligible)
+
+
+@router.post(
     "/register/request-otp",
     response_model=OtpAcceptedResponse,
     status_code=status.HTTP_202_ACCEPTED,
@@ -182,6 +199,7 @@ async def request_registration_otp(
             raise HTTPException(status_code=401, detail="Authentication required")
         challenge_id = await service.request_registration_phone(
             principal,
+            payload,
             client_ip=_client_ip(request),
             request_id=request.state.request_id,
         )
@@ -192,6 +210,66 @@ async def request_registration_otp(
             request_id=request.state.request_id,
         )
     return OtpAcceptedResponse(challenge_id=challenge_id)
+
+
+@router.post(
+    "/register/change-email",
+    response_model=OtpAcceptedResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+)
+async def change_registration_email(
+    payload: RegistrationEmailChangeRequest,
+    request: Request,
+    service: Annotated[AuthService, Depends(get_auth_service)],
+) -> OtpAcceptedResponse:
+    challenge_id = await service.change_registration_email(
+        payload,
+        client_ip=_client_ip(request),
+        request_id=request.state.request_id,
+    )
+    return OtpAcceptedResponse(challenge_id=challenge_id)
+
+
+@router.post(
+    "/register/change-phone",
+    response_model=OtpAcceptedResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+)
+async def change_registration_phone(
+    payload: RegistrationPhoneChangeRequest,
+    request: Request,
+    principal: Annotated[
+        AuthPrincipal | None,
+        Depends(get_optional_principal),
+    ],
+    service: Annotated[AuthService, Depends(get_auth_service)],
+) -> OtpAcceptedResponse:
+    if principal is None:
+        raise HTTPException(status_code=401, detail="Authentication required")
+    challenge_id = await service.change_registration_phone(
+        principal,
+        payload,
+        client_ip=_client_ip(request),
+        request_id=request.state.request_id,
+    )
+    return OtpAcceptedResponse(challenge_id=challenge_id)
+
+
+@router.get(
+    "/register/status",
+    response_model=RegistrationStatusResponse,
+)
+async def registration_status(
+    principal: Annotated[
+        AuthPrincipal | None,
+        Depends(get_optional_principal),
+    ],
+    service: Annotated[AuthService, Depends(get_auth_service)],
+) -> RegistrationStatusResponse:
+    if principal is None:
+        raise HTTPException(status_code=401, detail="Authentication required")
+    status_value = await service.get_registration_status(principal)
+    return RegistrationStatusResponse.model_validate(status_value)
 
 
 @router.post(

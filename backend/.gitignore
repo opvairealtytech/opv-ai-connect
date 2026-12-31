@@ -13,6 +13,7 @@ venv/
 !.env.cleanup.example
 secrets/
 .docker/
+.knowledge-blobs/
 tmp/
 *.tmp
 *.temp

@@ -19,6 +19,7 @@ async def run_worker(
     *,
     once: bool = False,
     resend_notification_id: str | None = None,
+    check_only: bool = False,
 ) -> None:
     if not settings.auth_enabled or not settings.mongodb_enabled:
         raise SystemExit(
@@ -59,6 +60,8 @@ async def run_worker(
             email_only=settings.notification_email_provider == "resend",
             support_email=settings.transactional_support_email,
         )
+        if check_only:
+            return
         if resend_notification_id is not None:
             if not await worker.process_resend_once(resend_notification_id):
                 raise SystemExit("No eligible email notification for the selected ID.")
@@ -78,6 +81,7 @@ def main() -> None:
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--once", action="store_true")
     modes.add_argument("--resend-once", action="store_true")
+    modes.add_argument("--check", action="store_true")
     args = parser.parse_args()
     settings = NotificationWorkerSettings()
     notification_id = None
@@ -98,8 +102,11 @@ def main() -> None:
             settings,
             once=args.once,
             resend_notification_id=notification_id,
+            check_only=args.check,
         )
     )
+    if args.check:
+        print("Notification worker database ready.")
 
 
 if __name__ == "__main__":

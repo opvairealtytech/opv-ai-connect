@@ -42,7 +42,10 @@ from app.modules.auth.rate_limit_repository import AuthRateLimitRepository
 from app.modules.auth.schemas import (
     LoginEmailOtpRequest,
     LoginPhoneOtpRequest,
+    RegistrationEmailChangeRequest,
     RegistrationEmailOtpRequest,
+    RegistrationPhoneChangeRequest,
+    RegistrationPhoneOtpRequest,
 )
 from app.modules.notifications.email_templates import (
     account_notice_email,
@@ -380,6 +383,15 @@ class AuthService:
         )
         return challenge_id
 
+    async def check_registration_email(
+        self,
+        email: str,
+    ) -> bool:
+        existing = await self._users.get_by_email(email.strip().casefold())
+        if not isinstance(existing, UserDocument):
+            return True
+        return existing.status is UserStatus.PENDING and existing.deleted_at is None
+
     async def request_registration_email(
         self,
         data: RegistrationEmailOtpRequest,
@@ -458,6 +470,7 @@ class AuthService:
     async def request_registration_phone(
         self,
         principal: AuthPrincipal,
+        data: RegistrationPhoneOtpRequest | None = None,
         *,
         client_ip: str,
         request_id: str,
@@ -465,11 +478,29 @@ class AuthService:
         user = principal.user
         if (
             user.onboarding_status is not OnboardingStatus.PENDING_PHONE_VERIFICATION
-            or user.phone_number is None
             or user.phone_verified_at is not None
         ):
             raise HTTPException(status_code=400, detail="Invalid request")
-        phone_number = user.phone_number
+        phone_identity: str | None
+        if data is not None:
+            phone_identity = data.phone_number
+            conflict = await self._users.get_by_phone(phone_identity)
+            if conflict is not None and conflict.id != user.id:
+                raise HTTPException(
+                    status_code=409,
+                    detail="A registration or account already uses this mobile number",
+                )
+            updated = await self._users.replace_pending_phone(
+                user.id,
+                new_phone=phone_identity,
+            )
+            if updated is None:
+                raise HTTPException(status_code=400, detail="Invalid request")
+        else:
+            phone_identity = user.phone_number
+        if phone_identity is None:
+            raise HTTPException(status_code=400, detail="Invalid request")
+        phone_number = str(phone_identity)
         await self._check_rate_limits(
             scope="registration_phone_request",
             identity=phone_number,
@@ -491,6 +522,178 @@ class AuthService:
             request_id=request_id,
             client_ip=client_ip,
         )
+
+    async def change_registration_email(
+        self,
+        data: RegistrationEmailChangeRequest,
+        *,
+        client_ip: str,
+        request_id: str,
+    ) -> str:
+        challenge = await self._active_challenges.get_by_challenge_id(data.challenge_id)
+        if (
+            challenge is None
+            or challenge.purpose is not OtpPurpose.REGISTRATION_EMAIL
+            or challenge.consumed_at is not None
+            or challenge.invalidated_at is not None
+            or challenge.expires_at <= utc_now()
+        ):
+            raise HTTPException(status_code=400, detail="Invalid or expired challenge")
+        old_email = ""
+        if challenge.user_id is not None:
+            user = await self._users.get(challenge.user_id)
+            if user is None:
+                raise HTTPException(status_code=400, detail="Invalid challenge")
+            old_email = user.normalized_email
+        else:
+            outbox = await self._outbox.get_by_challenge(data.challenge_id)
+            if outbox is None or outbox.encrypted_identity is None:
+                raise HTTPException(status_code=400, detail="Invalid challenge")
+            try:
+                old_email = (
+                    self._delivery_cipher.decrypt(
+                        outbox.encrypted_identity,
+                        kind="identity",
+                        challenge_id=data.challenge_id,
+                        channel=OtpChannel.EMAIL.value,
+                        purpose=OtpPurpose.REGISTRATION_EMAIL.value,
+                    )
+                    .strip()
+                    .casefold()
+                )
+            except Exception:
+                raise HTTPException(
+                    status_code=400, detail="Invalid challenge"
+                ) from None
+        if not old_email:
+            raise HTTPException(status_code=400, detail="Invalid challenge")
+        existing = await self._users.get_by_email(data.email)
+        if existing is not None and existing.normalized_email != old_email:
+            raise HTTPException(
+                status_code=409,
+                detail="An account or pending registration uses this email",
+            )
+        await self._check_rate_limits(
+            scope="registration_request",
+            identity=data.email.strip().casefold(),
+            client_ip=client_ip,
+            request_id=request_id,
+        )
+        await self._check_cooldown(
+            OtpPurpose.REGISTRATION_EMAIL,
+            data.email.strip().casefold(),
+            client_ip=client_ip,
+            request_id=request_id,
+        )
+        old_identity_digest = challenge.identity_digest
+        await self._outbox.cancel_pending(
+            identity_digest=old_identity_digest,
+            channel=OtpChannel.EMAIL,
+            purpose=OtpPurpose.REGISTRATION_EMAIL,
+            before_generation=challenge.generation + 1,
+        )
+        await self._active_challenges.invalidate(
+            data.challenge_id,
+            generation=challenge.generation,
+        )
+        user = await self._users.get_by_email(old_email)
+        if user is None:
+            raise HTTPException(status_code=400, detail="Invalid challenge")
+        updated = await self._users.replace_pending_email(
+            user.id,
+            new_email=data.email.strip().casefold(),
+        )
+        if updated is None:
+            raise HTTPException(status_code=409, detail="Email is unavailable")
+        request = RegistrationEmailOtpRequest(
+            email=data.email,
+            first_name=updated.first_name or "Customer",
+            last_name=updated.last_name or "Account",
+            country_code=updated.country_code or "GB",
+            company_website=updated.company_website or "https://example.org",
+            marketing_consent=updated.marketing_consent,
+            terms_accepted=True,
+        )
+        return await self.request_registration_email(
+            request,
+            client_ip=client_ip,
+            request_id=request_id,
+        )
+
+    async def change_registration_phone(
+        self,
+        principal: AuthPrincipal,
+        data: RegistrationPhoneChangeRequest,
+        *,
+        client_ip: str,
+        request_id: str,
+    ) -> str:
+        if (
+            principal.scope != "registration"
+            or principal.user.onboarding_status
+            is not OnboardingStatus.PENDING_PHONE_VERIFICATION
+            or principal.user.phone_verified_at is not None
+        ):
+            raise HTTPException(status_code=401, detail="Registration not eligible")
+        old_phone = principal.user.phone_number
+        old_digest = self._identity_digest(old_phone) if old_phone is not None else None
+        conflict = await self._users.get_by_phone(data.phone_number)
+        if conflict is not None and conflict.id != principal.user.id:
+            raise HTTPException(
+                status_code=409,
+                detail="A registration or account already uses this mobile number",
+            )
+        updated = await self._users.replace_pending_phone(
+            principal.user.id,
+            new_phone=data.phone_number,
+        )
+        if updated is None:
+            raise HTTPException(status_code=409, detail="Mobile number is unavailable")
+        await self._active_challenges.invalidate_for_user(principal.user.id)
+        if old_digest is not None:
+            await self._outbox.cancel_pending(
+                identity_digest=old_digest,
+                channel=OtpChannel.PHONE,
+                purpose=OtpPurpose.REGISTRATION_PHONE,
+                before_generation=1,
+            )
+        payload = RegistrationPhoneOtpRequest(
+            channel="phone",
+            country_code=data.country_code,
+            phone_number=data.phone_number,
+        )
+        return await self.request_registration_phone(
+            principal,
+            payload,
+            client_ip=client_ip,
+            request_id=request_id,
+        )
+
+    async def get_registration_status(
+        self,
+        principal: AuthPrincipal,
+    ) -> dict[str, object]:
+        if principal.scope != "registration":
+            raise HTTPException(status_code=401, detail="Registration not eligible")
+        email_challenge = await self._active_challenges.get_by_user_and_purpose(
+            user_id=principal.user.id,
+            purpose=OtpPurpose.REGISTRATION_EMAIL,
+        )
+        phone_challenge = await self._active_challenges.get_by_user_and_purpose(
+            user_id=principal.user.id,
+            purpose=OtpPurpose.REGISTRATION_PHONE,
+        )
+        return {
+            "onboarding_status": principal.user.onboarding_status.value,
+            "email_verified": principal.user.email_verified_at is not None,
+            "phone_verified": principal.user.phone_verified_at is not None,
+            "email_challenge_id": (
+                email_challenge.challenge_id if email_challenge is not None else None
+            ),
+            "phone_challenge_id": (
+                phone_challenge.challenge_id if phone_challenge is not None else None
+            ),
+        }
 
     async def request_login(
         self,

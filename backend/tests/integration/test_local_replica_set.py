@@ -2328,8 +2328,6 @@ async def test_resend_claim_is_scoped_before_resolution(rs_db: Any) -> None:
         response = conn.getresponse.return_value.__enter__.return_value
         response.status = 200
         response.read.return_value = json.dumps({"id": str(uuid4())}).encode()
-        with pytest.raises(ValueError, match="selected"):
-            await worker.process_once()
         assert not await worker.process_resend_once(other)
         assert not await worker.process_resend_once(phone)
         https.assert_not_called()

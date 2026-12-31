@@ -97,6 +97,26 @@ class ActiveOtpChallengeRepository:
             ActiveOtpChallengeDocument.model_validate(raw) if raw is not None else None
         )
 
+    async def get_by_user_and_purpose(
+        self,
+        *,
+        user_id: MongoObjectId,
+        purpose: OtpPurpose,
+    ) -> ActiveOtpChallengeDocument | None:
+        raw = await self._collection.find_one(
+            {
+                "user_id": user_id,
+                "purpose": purpose.value,
+                "consumed_at": None,
+                "invalidated_at": None,
+                "expires_at": {"$gt": utc_now()},
+            },
+            sort=[("created_at", -1)],
+        )
+        return (
+            ActiveOtpChallengeDocument.model_validate(raw) if raw is not None else None
+        )
+
     async def activate(
         self,
         *,

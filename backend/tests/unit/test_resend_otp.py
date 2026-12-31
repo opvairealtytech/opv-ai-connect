@@ -5,7 +5,7 @@ import secrets
 import ssl
 from datetime import timedelta
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 from uuid import uuid4
 
 import pytest
@@ -316,17 +316,27 @@ async def test_smtp_and_mock_with_context() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("selection", [None, "", "invalid", "x" * 65])
+@pytest.mark.parametrize("selection", ["", "invalid", "x" * 65])
 async def test_pilot_requires_explicit_challenge_before_db(
-    selection: str | None,
+    selection: str,
 ) -> None:
+    from cryptography.fernet import Fernet
+
     from scripts.auth_delivery_worker import run_worker
 
+    settings = _worker(
+        auth_enabled=True,
+        mongodb_enabled=True,
+        AUTH_WORKER_MONGODB_URI="mongodb://localhost:27017",
+        auth_jwt_secret=SecretStr("j" * 40),
+        auth_otp_secret=SecretStr("o" * 40),
+        auth_delivery_encryption_key=SecretStr(Fernet.generate_key().decode()),
+    )
     with (
         patch("scripts.auth_delivery_worker.MongoDatabase") as mongo,
-        pytest.raises(SystemExit, match="scoped pilot"),
+        pytest.raises(SystemExit, match="valid challenge"),
     ):
-        await run_worker(_worker(), resend_challenge_id=selection)
+        await run_worker(settings, resend_challenge_id=selection)
     mongo.assert_not_called()
 
 
@@ -357,6 +367,58 @@ async def test_pilot_stops_after_one_selected_job() -> None:
         await run_worker(settings, resend_challenge_id=target)
         worker.return_value.process_resend_once.assert_awaited_once_with(target)
         worker.return_value.run_forever.assert_not_called()
+        mongo.return_value.close.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_resend_process_once_claims_email_only(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.modules.auth.delivery_worker import AuthOtpDeliveryWorker
+
+    delivery = object()
+    worker = AuthOtpDeliveryWorker.__new__(AuthOtpDeliveryWorker)
+    worker._settings = _worker(auth_sms_provider="disabled")
+    worker._outbox = AsyncMock()
+    claim_next = AsyncMock(return_value=delivery)
+    process_claim = AsyncMock(return_value=True)
+    monkeypatch.setattr(worker._outbox, "claim_next", claim_next)
+    monkeypatch.setattr(worker, "_process_claim", process_claim)
+
+    assert await worker.process_once()
+    claim_next.assert_awaited_once_with(
+        lease_seconds=60,
+        email_only=True,
+    )
+    process_claim.assert_awaited_once_with(delivery)
+
+
+@pytest.mark.asyncio
+async def test_continuous_resend_worker_polls_email_only() -> None:
+    from cryptography.fernet import Fernet
+
+    from scripts.auth_delivery_worker import run_worker
+
+    settings = _worker(
+        auth_enabled=True,
+        auth_jwt_secret=SecretStr("j" * 40),
+        auth_otp_secret=SecretStr("o" * 40),
+        auth_delivery_encryption_key=SecretStr(Fernet.generate_key().decode()),
+        mongodb_enabled=True,
+        AUTH_WORKER_MONGODB_URI="mongodb://localhost:27017",
+    )
+    with (
+        patch("scripts.auth_delivery_worker.MongoDatabase") as mongo,
+        patch("scripts.auth_delivery_worker.AuthOtpDeliveryWorker") as worker,
+    ):
+        mongo.return_value.connect = AsyncMock(return_value=True)
+        mongo.return_value.close = AsyncMock()
+        run_forever = AsyncMock()
+        worker.return_value.run_forever = run_forever
+        await run_worker(settings)
+        run_forever.assert_awaited_once()
+        worker.return_value.process_resend_once.assert_not_called()
+        worker.return_value.process_once.assert_not_called()
         mongo.return_value.close.assert_awaited_once()
 
 

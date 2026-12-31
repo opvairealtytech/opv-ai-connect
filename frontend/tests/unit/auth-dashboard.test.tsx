@@ -15,6 +15,7 @@ import { restoreSession, setSession } from "@/lib/redux/auth-slice";
 
 const { replace } = vi.hoisted(() => ({ replace: vi.fn() }));
 const authApi = vi.hoisted(() => ({
+  checkRegistrationEmail: vi.fn(),
   bootstrapCsrf: vi.fn(),
   getCurrentUser: vi.fn(),
   isUnauthorized: vi.fn(),
@@ -66,6 +67,7 @@ describe("backend authentication", () => {
   beforeEach(() => {
     replace.mockClear();
     vi.clearAllMocks();
+    authApi.checkRegistrationEmail.mockResolvedValue(true);
   });
 
   it("registers with backend fields, verifies both codes, and preserves onboarding gate", async () => {
@@ -113,13 +115,10 @@ describe("backend authentication", () => {
     fireEvent.change(screen.getByLabelText("Company website"), {
       target: { value: "https://example.com" },
     });
-    fireEvent.change(screen.getByLabelText("Mobile number"), {
-      target: { value: "9876543210" },
-    });
     fireEvent.click(
       screen.getByLabelText(/I agree to the OPV AI Connect Terms/),
     );
-    fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+    fireEvent.click(screen.getByRole("button", { name: "Sign up" }));
 
     expect(
       await screen.findByRole("heading", {
@@ -132,7 +131,6 @@ describe("backend authentication", () => {
       last_name: "Sharma",
       country_code: "IN",
       company_website: "https://example.com",
-      phone_number: "+919876543210",
       marketing_consent: false,
       terms_accepted: true,
     });
@@ -141,11 +139,25 @@ describe("backend authentication", () => {
       target: { value: "123456" },
     });
     fireEvent.click(screen.getByRole("button", { name: "Verify email" }));
+    await waitFor(() => {
+      expect(authApi.verifyRegistrationOtp).toHaveBeenCalledWith(
+        "email-challenge",
+        "123456",
+      );
+    });
     expect(
-      await screen.findByRole("heading", { name: "Verify your mobile number" }),
+      await screen.findByRole("heading", { name: "Enter your mobile number" }),
     ).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText("Mobile number"), {
+      target: { value: "9876543210" },
+    });
     fireEvent.click(
       screen.getByRole("button", { name: "Send phone verification code" }),
+    );
+    expect(authApi.requestRegistrationPhoneOtp).toHaveBeenCalledWith(
+      "registration-token",
+      "IN",
+      "+919876543210",
     );
     expect(
       await screen.findByRole("heading", { name: "Enter your phone code" }),

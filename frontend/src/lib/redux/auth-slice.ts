@@ -5,6 +5,8 @@ import {
 } from "@reduxjs/toolkit";
 import {
   bootstrapCsrf,
+  changeRegistrationEmail as apiChangeRegistrationEmail,
+  changeRegistrationPhone as apiChangeRegistrationPhone,
   getCurrentUser,
   isUnauthorized,
   logoutSession,
@@ -77,14 +79,12 @@ export const requestRegistrationOtp = createAsyncThunk<
 
 export const verifyRegistrationEmailOtp = createAsyncThunk<
   AuthTokenResponse,
-  string,
+  { challengeId: string; code: string },
   { state: { auth: AuthState }; rejectValue: string }
 >(
   "auth/verifyRegistrationEmailOtp",
-  async (code, { getState, rejectWithValue }) => {
-    const challengeId = getState().auth.challengeId;
+  async ({ challengeId, code }, { rejectWithValue }) => {
     if (!challengeId) return rejectWithValue("Request a new email code first.");
-
     try {
       return await apiVerifyRegistrationOtp(challengeId, code);
     } catch (error) {
@@ -95,17 +95,61 @@ export const verifyRegistrationEmailOtp = createAsyncThunk<
 
 export const requestRegistrationPhoneOtp = createAsyncThunk<
   string,
-  void,
+  { countryCode: string; phoneNumber: string },
   { state: { auth: AuthState }; rejectValue: string }
 >(
   "auth/requestRegistrationPhoneOtp",
-  async (_, { getState, rejectWithValue }) => {
+  async ({ countryCode, phoneNumber }, { getState, rejectWithValue }) => {
     const accessToken = getState().auth.accessToken;
     if (!accessToken)
       return rejectWithValue("Verify your email before your phone.");
 
     try {
-      return await apiRequestRegistrationPhoneOtp(accessToken);
+      return await apiRequestRegistrationPhoneOtp(
+        accessToken,
+        countryCode,
+        phoneNumber,
+      );
+    } catch (error) {
+      return rejectWithValue(errorMessage(error));
+    }
+  },
+);
+
+export const changeRegistrationEmail = createAsyncThunk<
+  string,
+  string,
+  { state: { auth: AuthState }; rejectValue: string }
+>(
+  "auth/changeRegistrationEmail",
+  async (email, { getState, rejectWithValue }) => {
+    const challengeId = getState().auth.challengeId;
+    if (!challengeId)
+      return rejectWithValue("Request an email code before changing email.");
+    try {
+      return await apiChangeRegistrationEmail(challengeId, email);
+    } catch (error) {
+      return rejectWithValue(errorMessage(error));
+    }
+  },
+);
+
+export const changeRegistrationPhone = createAsyncThunk<
+  string,
+  { countryCode: string; phoneNumber: string },
+  { state: { auth: AuthState }; rejectValue: string }
+>(
+  "auth/changeRegistrationPhone",
+  async ({ countryCode, phoneNumber }, { getState, rejectWithValue }) => {
+    const accessToken = getState().auth.accessToken;
+    if (!accessToken)
+      return rejectWithValue("Verify your email before changing phone.");
+    try {
+      return await apiChangeRegistrationPhone(
+        accessToken,
+        countryCode,
+        phoneNumber,
+      );
     } catch (error) {
       return rejectWithValue(errorMessage(error));
     }
@@ -229,6 +273,14 @@ const authSlice = createSlice({
       state.sessionChecked = true;
       state.error = null;
     },
+    setRegistrationToken(state, action: PayloadAction<AuthTokenResponse>) {
+      applyToken(state, action.payload);
+      state.challengeId = null;
+      state.channel = "phone";
+      state.phase = "contact";
+      state.status = "idle";
+      state.error = null;
+    },
     clearAuthError(state) {
       state.error = null;
     },
@@ -261,6 +313,7 @@ const authSlice = createSlice({
         applyToken(state, action.payload);
         state.challengeId = null;
         state.channel = "phone";
+        state.phase = "contact";
         state.status = "idle";
       })
       .addCase(verifyRegistrationEmailOtp.rejected, (state, action) => {
@@ -284,6 +337,40 @@ const authSlice = createSlice({
           action.payload ??
           action.error.message ??
           "Could not request a phone code.";
+        state.status = "idle";
+      })
+      .addCase(changeRegistrationEmail.pending, (state) => {
+        state.error = null;
+        state.status = "requesting";
+      })
+      .addCase(changeRegistrationEmail.fulfilled, (state, action) => {
+        state.challengeId = action.payload;
+        state.channel = "email";
+        state.phase = "code";
+        state.status = "idle";
+      })
+      .addCase(changeRegistrationEmail.rejected, (state, action) => {
+        state.error =
+          action.payload ??
+          action.error.message ??
+          "Could not change the registration email.";
+        state.status = "idle";
+      })
+      .addCase(changeRegistrationPhone.pending, (state) => {
+        state.error = null;
+        state.status = "requesting";
+      })
+      .addCase(changeRegistrationPhone.fulfilled, (state, action) => {
+        state.challengeId = action.payload;
+        state.channel = "phone";
+        state.phase = "code";
+        state.status = "idle";
+      })
+      .addCase(changeRegistrationPhone.rejected, (state, action) => {
+        state.error =
+          action.payload ??
+          action.error.message ??
+          "Could not change the mobile number.";
         state.status = "idle";
       })
       .addCase(verifyRegistrationPhoneOtp.pending, (state) => {
@@ -381,5 +468,6 @@ const authSlice = createSlice({
   },
 });
 
-export const { clearAuthError, setAuthFlow, setSession } = authSlice.actions;
+export const { clearAuthError, setAuthFlow, setRegistrationToken, setSession } =
+  authSlice.actions;
 export const authReducer = authSlice.reducer;

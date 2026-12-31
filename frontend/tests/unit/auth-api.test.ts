@@ -31,7 +31,6 @@ describe("authentication API client", () => {
         last_name: "Customer",
         country_code: "GB",
         company_website: "https://example.org",
-        phone_number: "+447700900123",
         marketing_consent: false,
         terms_accepted: true,
       }),
@@ -42,7 +41,6 @@ describe("authentication API client", () => {
       "/auth/register/request-otp",
       expect.objectContaining({
         email: "casey@example.org",
-        phone_number: "+447700900123",
         terms_accepted: true,
       }),
       expect.objectContaining({
@@ -56,10 +54,18 @@ describe("authentication API client", () => {
       data: { status: "accepted", challenge_id: "opaque-phone-id" },
     } as never);
 
-    await requestRegistrationPhoneOtp("registration-token");
+    await requestRegistrationPhoneOtp(
+      "registration-token",
+      "GB",
+      "+447700900123",
+    );
     expect(post).toHaveBeenCalledWith(
       "/auth/register/request-otp",
-      { channel: "phone" },
+      {
+        channel: "phone",
+        country_code: "GB",
+        phone_number: "+447700900123",
+      },
       expect.objectContaining({
         headers: { Authorization: "Bearer registration-token" },
       }),
@@ -195,7 +201,6 @@ describe("authentication API client", () => {
         last_name: "One",
         country_code: "GB",
         company_website: "https://example.org",
-        phone_number: "+447700900123",
         marketing_consent: false,
         terms_accepted: true,
       }),
