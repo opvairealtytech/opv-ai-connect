@@ -182,6 +182,8 @@ COLLECTION_VALIDATORS: dict[str, dict[str, object]] = {
                             "roles.read",
                             "roles.manage",
                             "audit_logs.read",
+                            "knowledge.read",
+                            "knowledge.manage",
                         ],
                     },
                 },

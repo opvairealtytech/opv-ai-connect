@@ -21,18 +21,20 @@ class RegistrationCreate(InputModel):
 
 class RegistrationEmailOtpRequest(RegistrationCreate):
     channel: Literal["email"] = "email"
-    phone_number: PhoneNumber
+    phone_number: PhoneNumber | None = None
 
     @model_validator(mode="after")
-    def validate_country_phone(self) -> "RegistrationEmailOtpRequest":
+    def validate_optional_phone(self) -> "RegistrationEmailOtpRequest":
+        if self.phone_number is None:
+            return self
         try:
             parsed = phonenumbers.parse(self.phone_number, self.country_code)
         except phonenumbers.NumberParseException as exc:
             raise ValueError("Invalid mobile number for country") from exc
-        country_calling_code = phonenumbers.country_code_for_region(self.country_code)
-        if (
-            not phonenumbers.is_valid_number(parsed)
-            or parsed.country_code != country_calling_code
+        if not phonenumbers.is_valid_number(
+            parsed
+        ) or parsed.country_code != phonenumbers.country_code_for_region(
+            self.country_code
         ):
             raise ValueError("Invalid mobile number for country")
         object.__setattr__(
@@ -45,6 +47,76 @@ class RegistrationEmailOtpRequest(RegistrationCreate):
 
 class RegistrationPhoneOtpRequest(InputModel):
     channel: Literal["phone"]
+    country_code: CountryCode
+    phone_number: PhoneNumber
+
+    @model_validator(mode="after")
+    def validate_phone(self) -> "RegistrationPhoneOtpRequest":
+        try:
+            parsed = phonenumbers.parse(self.phone_number, self.country_code)
+        except phonenumbers.NumberParseException as exc:
+            raise ValueError("Invalid mobile number") from exc
+        if not phonenumbers.is_valid_number(
+            parsed
+        ) or parsed.country_code != phonenumbers.country_code_for_region(
+            self.country_code
+        ):
+            raise ValueError("Invalid mobile number")
+        object.__setattr__(
+            self,
+            "phone_number",
+            phonenumbers.format_number(parsed, phonenumbers.PhoneNumberFormat.E164),
+        )
+        return self
+
+
+class RegistrationEmailChangeRequest(InputModel):
+    challenge_id: str = Field(
+        min_length=32,
+        max_length=64,
+        pattern=r"^[A-Za-z0-9_-]+$",
+    )
+    email: EmailAddress
+
+
+class RegistrationEligibilityRequest(InputModel):
+    email: EmailAddress
+
+
+class RegistrationEligibilityResponse(InputModel):
+    eligible: bool
+
+
+class RegistrationPhoneChangeRequest(InputModel):
+    country_code: CountryCode
+    phone_number: PhoneNumber
+
+    @model_validator(mode="after")
+    def validate_phone(self) -> "RegistrationPhoneChangeRequest":
+        try:
+            parsed = phonenumbers.parse(self.phone_number, self.country_code)
+        except phonenumbers.NumberParseException as exc:
+            raise ValueError("Invalid mobile number") from exc
+        if not phonenumbers.is_valid_number(
+            parsed
+        ) or parsed.country_code != phonenumbers.country_code_for_region(
+            self.country_code
+        ):
+            raise ValueError("Invalid mobile number for country")
+        object.__setattr__(
+            self,
+            "phone_number",
+            phonenumbers.format_number(parsed, phonenumbers.PhoneNumberFormat.E164),
+        )
+        return self
+
+
+class RegistrationStatusResponse(InputModel):
+    onboarding_status: str
+    email_verified: bool
+    phone_verified: bool
+    email_challenge_id: str | None = None
+    phone_challenge_id: str | None = None
 
 
 RegistrationOtpRequest = Annotated[

@@ -10,7 +10,6 @@ export type RegistrationRequest = {
   last_name: string;
   country_code: string;
   company_website: string;
-  phone_number: string;
   marketing_consent: boolean;
   terms_accepted: true;
 };
@@ -212,10 +211,32 @@ export function requestRegistrationOtp(payload: RegistrationRequest) {
   return requestOtp("/auth/register/request-otp", payload);
 }
 
-export function requestRegistrationPhoneOtp(accessToken: string) {
+export async function checkRegistrationEmail(email: string): Promise<boolean> {
+  const response: unknown = await request(
+    "post",
+    "/auth/register/check-email",
+    {
+      data: { email },
+    },
+  );
+  if (!isRecord(response) || typeof response.eligible !== "boolean") {
+    throw invalidResponse();
+  }
+  return response.eligible;
+}
+
+export function requestRegistrationPhoneOtp(
+  accessToken: string,
+  countryCode: string,
+  phoneNumber: string,
+) {
   return requestOtp(
     "/auth/register/request-otp",
-    { channel: "phone" },
+    {
+      channel: "phone",
+      country_code: countryCode,
+      phone_number: phoneNumber,
+    },
     accessToken,
   );
 }
@@ -231,6 +252,54 @@ export function verifyRegistrationOtp(
   })
     .then(parseAuthTokenResponse)
     .then(ensureCsrfToken);
+}
+
+export function changeRegistrationEmail(challengeId: string, email: string) {
+  return requestOtp("/auth/register/change-email", {
+    challenge_id: challengeId,
+    email,
+  });
+}
+
+export function changeRegistrationPhone(
+  accessToken: string,
+  countryCode: string,
+  phoneNumber: string,
+) {
+  return requestOtp(
+    "/auth/register/change-phone",
+    {
+      country_code: countryCode,
+      phone_number: phoneNumber,
+    },
+    accessToken,
+  );
+}
+
+export type RegistrationStatus = {
+  onboarding_status: string;
+  email_verified: boolean;
+  phone_verified: boolean;
+  email_challenge_id: string | null;
+  phone_challenge_id: string | null;
+};
+
+export function getRegistrationStatus(
+  accessToken: string,
+): Promise<RegistrationStatus> {
+  return request<unknown>("get", "/auth/register/status", {
+    headers: { Authorization: `Bearer ${accessToken}` },
+  }).then((value) => {
+    if (
+      !isRecord(value) ||
+      typeof value.onboarding_status !== "string" ||
+      typeof value.email_verified !== "boolean" ||
+      typeof value.phone_verified !== "boolean"
+    ) {
+      throw invalidResponse();
+    }
+    return value as unknown as RegistrationStatus;
+  });
 }
 
 export function verifyLoginOtp(challengeId: string, code: string) {

@@ -15,6 +15,7 @@ async def run_worker(
     *,
     once: bool = False,
     resend_delivery_id: str | None = None,
+    check_only: bool = False,
 ) -> None:
     if not settings.auth_enabled or not settings.mongodb_enabled:
         raise SystemExit(
@@ -53,6 +54,8 @@ async def run_worker(
             else "http://127.0.0.1:5173",
             support_email=settings.transactional_support_email,
         )
+        if check_only:
+            return
         if resend_delivery_id is not None:
             if not await worker.process_resend_once(resend_delivery_id):
                 raise SystemExit("No eligible invitation for the selected ID.")
@@ -72,6 +75,7 @@ def main() -> None:
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--once", action="store_true")
     modes.add_argument("--resend-once", action="store_true")
+    modes.add_argument("--check", action="store_true")
     args = parser.parse_args()
     settings = InvitationWorkerSettings()
     delivery_id = None
@@ -93,10 +97,13 @@ def main() -> None:
                 settings,
                 once=args.once,
                 resend_delivery_id=delivery_id,
+                check_only=args.check,
             )
         )
     except Exception:
         raise SystemExit("Invitation worker unavailable.") from None
+    if args.check:
+        print("Invitation worker database ready.")
 
 
 if __name__ == "__main__":

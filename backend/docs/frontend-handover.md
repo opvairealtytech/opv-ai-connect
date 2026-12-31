@@ -156,6 +156,35 @@ Validate form fields client-side and surface `error.message` plus
 - **Backend-only webhook:** `POST /api/v1/webhooks/resend` (Svix HMAC-SHA256
   signed; not called by frontend).
 
+## Staged passwordless registration
+
+The registration UI is staged and mobile-number collection occurs only after
+email verification:
+
+1. `POST /api/v1/auth/register/check-email` checks whether an email is eligible
+   without creating an account.
+2. `POST /api/v1/auth/register/request-otp` accepts staged email registration
+   details or `{channel:"phone",country_code,phone_number}` with the
+   registration bearer.
+3. `POST /api/v1/auth/register/verify-otp` verifies email or mobile and issues
+   the registration bearer or full session respectively.
+4. `POST /api/v1/auth/register/change-email` accepts a challenge ID and
+   corrected email before email verification.
+5. `POST /api/v1/auth/register/change-phone` accepts `{country_code,
+   phone_number}` with the registration bearer before mobile verification.
+6. `GET /api/v1/auth/register/status` returns the current registration state
+   and active challenge IDs to a registration bearer.
+
+The frontend stores the challenge ID explicitly through the staged flow and
+uses a registration bearer between email and mobile verification. It does not
+store OTP codes or passwords. Refresh-safe status uses the existing registration
+session and refresh cookie contract.
+
+Legacy initial registration requests that include `phone_number` remain
+accepted for compatibility. New UI submissions use staged email-only details.
+The backend preserves existing OTP cooldowns, rate limits, outbox leases,
+challenge generation fencing and encrypted payload cleanup.
+
 ## Unavailable / incomplete features
 
 Do not build frontend screens against these yet—their backend module

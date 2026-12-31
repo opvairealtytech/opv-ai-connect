@@ -60,7 +60,7 @@ def _make_settings(**overrides: Any) -> Settings:
         "auth_sms_provider": "mock",
     }
     defaults.update(overrides)
-    return Settings(**defaults)
+    return Settings(_env_file=None, **defaults)
 
 
 def _make_guard_db() -> InMemoryDatabase:

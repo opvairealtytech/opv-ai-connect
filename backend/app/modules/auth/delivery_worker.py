@@ -204,15 +204,18 @@ class AuthOtpDeliveryWorker:
         return (user, identity) if valid else None
 
     async def process_once(self) -> bool:
-        if (
-            self._settings.auth_email_provider == "resend"
-            or self._settings.auth_sms_provider
-            in ("2factor_live", "2factor_custom_live")
+        if self._settings.auth_sms_provider in (
+            "2factor_live",
+            "2factor_custom_live",
         ):
-            raise ValueError(
-                "Live provider workers require a single selected challenge"
+            raise ValueError("Live 2Factor requires an explicitly selected challenge")
+        if self._settings.auth_email_provider == "resend":
+            delivery = await self._outbox.claim_next(
+                lease_seconds=LEASE_SECONDS,
+                email_only=True,
             )
-        delivery = await self._outbox.claim_next(lease_seconds=LEASE_SECONDS)
+        else:
+            delivery = await self._outbox.claim_next(lease_seconds=LEASE_SECONDS)
         return await self._process_claim(delivery)
 
     async def process_resend_once(self, challenge_id: str) -> bool:

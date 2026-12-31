@@ -18,6 +18,14 @@ async def run_worker(
     twofactor_challenge_id: str | None = None,
     check_only: bool = False,
 ) -> None:
+    if (
+        not check_only
+        and settings.auth_email_provider == "disabled"
+        and settings.auth_sms_provider == "disabled"
+    ):
+        raise SystemExit(
+            "No delivery provider selected. Use a scoped worker or --check."
+        )
     if settings.auth_sms_provider == "2factor":
         raise SystemExit("2Factor is offline only. Run the mocked provider tests.")
     if settings.auth_sms_provider in ("2factor_live", "2factor_custom_live"):
@@ -37,15 +45,21 @@ async def run_worker(
     elif twofactor_challenge_id is not None:
         raise SystemExit("The selected provider is not live 2Factor.")
     if settings.auth_email_provider == "resend":
-        if (
-            not resend_challenge_id
-            or not re.fullmatch(r"[A-Za-z0-9_-]{32,64}", resend_challenge_id)
-            or settings.environment not in ("development", "testing")
-            or settings.auth_sms_provider not in ("mock", "disabled")
-            or settings.debug
+        if settings.environment not in ("development", "testing") or settings.debug:
+            raise SystemExit(
+                "Resend delivery requires a development/testing environment "
+                "with DEBUG=false."
+            )
+        if settings.auth_sms_provider not in ("mock", "disabled"):
+            raise SystemExit(
+                "Resend continuous delivery requires SMS disabled or mocked."
+            )
+        if resend_challenge_id is not None and not re.fullmatch(
+            r"[A-Za-z0-9_-]{32,64}",
+            resend_challenge_id,
         ):
             raise SystemExit(
-                "Resend requires a scoped pilot with SMS disabled or mocked."
+                "Resend requires a scoped pilot with a valid challenge ID."
             )
     elif resend_challenge_id is not None:
         raise SystemExit("The selected provider is not Resend.")

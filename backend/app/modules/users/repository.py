@@ -78,6 +78,90 @@ class UserRepository:
             "User",
         )
 
+    async def replace_pending_email(
+        self,
+        user_id: MongoObjectId,
+        *,
+        new_email: str,
+        session: AsyncClientSession | None = None,
+    ) -> UserDocument | None:
+        duplicate = await find_document(
+            self._collection,
+            {
+                "normalized_email": normalize_email(new_email),
+                "deleted_at": None,
+            },
+            UserDocument,
+            session=session,
+        )
+        if duplicate is not None and duplicate.id != user_id:
+            raise DuplicateRecordError("User")
+        return await update_document(
+            self._collection,
+            {
+                "_id": user_id,
+                "status": UserStatus.PENDING.value,
+                "deleted_at": None,
+                "email_verified_at": None,
+                "onboarding_status": (
+                    OnboardingStatus.PENDING_EMAIL_VERIFICATION.value
+                ),
+            },
+            {
+                "email": new_email,
+                "normalized_email": normalize_email(new_email),
+                "email_verified_at": None,
+                "phone_verified_at": None,
+                "onboarding_status": (
+                    OnboardingStatus.PENDING_EMAIL_VERIFICATION.value
+                ),
+                "updated_at": utc_now(),
+            },
+            UserDocument,
+            "User",
+            session=session,
+        )
+
+    async def replace_pending_phone(
+        self,
+        user_id: MongoObjectId,
+        *,
+        new_phone: str,
+        session: AsyncClientSession | None = None,
+    ) -> UserDocument | None:
+        duplicate = await find_document(
+            self._collection,
+            {
+                "phone_number": new_phone,
+                "deleted_at": None,
+            },
+            UserDocument,
+            session=session,
+        )
+        if duplicate is not None and duplicate.id != user_id:
+            raise DuplicateRecordError("User")
+        return await update_document(
+            self._collection,
+            {
+                "_id": user_id,
+                "status": UserStatus.PENDING.value,
+                "deleted_at": None,
+                "email_verified_at": {"$ne": None},
+                "phone_verified_at": None,
+                "onboarding_status": (
+                    OnboardingStatus.PENDING_PHONE_VERIFICATION.value
+                ),
+            },
+            {
+                "phone_number": new_phone,
+                "phone_verified_at": None,
+                "updated_at": utc_now(),
+            },
+            UserDocument,
+            "User",
+            session=session,
+        )
+
     async def mark_email_verified(
         self,
         user_id: MongoObjectId,

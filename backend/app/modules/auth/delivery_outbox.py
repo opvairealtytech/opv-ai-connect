@@ -21,6 +21,13 @@ class AuthOtpDeliveryOutboxRepository:
     def __init__(self, database: Database) -> None:
         self._collection = database["auth_otp_delivery_outbox"]
 
+    async def get_by_challenge(
+        self,
+        challenge_id: str,
+    ) -> AuthOtpDeliveryDocument | None:
+        raw = await self._collection.find_one({"challenge_id": challenge_id})
+        return AuthOtpDeliveryDocument.model_validate(raw) if raw is not None else None
+
     async def create_login_request(
         self,
         *,
@@ -286,11 +293,14 @@ class AuthOtpDeliveryOutboxRepository:
         lease_seconds: int = 60,
         email_target: tuple[str, tuple[str, ...]] | None = None,
         sms_target: tuple[str, tuple[str, ...]] | None = None,
+        email_only: bool = False,
     ) -> AuthOtpDeliveryDocument | None:
         now = utc_now()
         target: dict[str, object] = {}
-        if email_target is not None and sms_target is not None:
-            raise ValueError("An outbox claim cannot target email and SMS together")
+        target_count = int(email_target is not None) + int(sms_target is not None)
+        target_count += int(email_only)
+        if target_count > 1:
+            raise ValueError("An outbox claim cannot combine delivery targets")
         if email_target is not None:
             challenge_id, digests = email_target
             target = {
@@ -305,6 +315,8 @@ class AuthOtpDeliveryOutboxRepository:
                 "challenge_id": challenge_id,
                 "identity_digest": {"$in": list(digests)},
             }
+        elif email_only:
+            target = {"channel": OtpChannel.EMAIL.value}
         raw = await self._collection.find_one_and_update(
             {
                 **target,

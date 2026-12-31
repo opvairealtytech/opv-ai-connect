@@ -16,6 +16,8 @@ PermissionId = Literal[
     "roles.read",
     "roles.manage",
     "audit_logs.read",
+    "knowledge.read",
+    "knowledge.manage",
 ]
 
 

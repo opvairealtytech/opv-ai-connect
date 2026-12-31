@@ -39,6 +39,8 @@ ALL_PERMISSIONS: tuple[PermissionId, ...] = (
     "roles.read",
     "roles.manage",
     "audit_logs.read",
+    "knowledge.read",
+    "knowledge.manage",
 )
 
 TEMPLATE_BY_NAME = {template.name: template for template in DEFAULT_ROLE_TEMPLATES}

@@ -232,3 +232,7 @@ Review the diff and submit the lock with the declaration changes. CI resolves
 the declared graph on both systems and rejects missing or incompatible pins.
 Windows also rejects unused pins. Linux permits extra Windows-only packages.
 Remove only the temporary environment you created after verification.
+
+## Persistent authenticated development
+
+See [the local runtime guide](development-runtime.md) for normal startup, isolated frontend mocks, Atlas credential entry and one-shot workers.
