@@ -1,91 +1,139 @@
-from collections.abc import AsyncGenerator
+"""FastAPI application entrypoint and unified lifecycle."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import logging
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
-import uvicorn
 from fastapi import FastAPI, Request
-from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from starlette.exceptions import HTTPException
 
-from app.api.router import build_router
-from app.core.config import Settings
-from app.core.exceptions import error_response, http_error, validation_error
-from app.core.logging import RequestLog, configure_logging
-from app.db.exceptions import DatabaseUnavailableError
-from app.db.mongo import MongoDatabase
-from app.integrations.otp.factory import build_email_provider, build_sms_provider
+from app.auth.repository import AuthRepository
+from app.auth.router import auth_router, health_router
+from app.auth.security import CryptoBox
+from app.auth.service import AuthError, AuthService
+from app.communication.service import (
+    CommunicationService,
+    build_email_sender,
+    build_sms_sender,
+)
+from app.communication.worker import CommunicationWorker
+from app.config import Settings, configure_logging, get_settings
+from app.database import MongoDatabase, ensure_auth_schema
+
+logger = logging.getLogger(__name__)
 
 
-async def database_error(request: Request, _exc: Exception) -> JSONResponse:
-    _ = _exc
-    return error_response(request, 503)
-
-
-def create_app(settings: Settings | None = None) -> FastAPI:
-    settings = settings or Settings()
-    local = settings.environment in ("development", "testing")
+def create_app(
+    settings: Settings | None = None,
+    *,
+    email_sender_override: object | None = None,
+    sms_sender_override: object | None = None,
+) -> FastAPI:
+    resolved = settings or get_settings()
+    configure_logging(resolved.log_level)
 
     @asynccontextmanager
-    async def lifespan(api: FastAPI) -> AsyncGenerator[None]:
-        database: MongoDatabase | None = None
-        api.state.mongo_database = None
+    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        app.state.settings = resolved
+        app.state.mongo_database = None
+        app.state.worker_mongo_database = None
+        app.state.communication_worker = None
+        worker_task: asyncio.Task[None] | None = None
+        stop_event = asyncio.Event()
+
+        if resolved.mongodb_enabled:
+            mongo_db = MongoDatabase(resolved)
+            app.state.mongo_database = mongo_db
+            await mongo_db.ping()
+            await ensure_auth_schema(mongo_db.db)
+
+            worker_db = mongo_db
+            if resolved.auth_worker_mongodb_uri is not None:
+                worker_db = MongoDatabase(
+                    resolved, uri_override=resolved.auth_worker_mongodb_uri
+                )
+                app.state.worker_mongo_database = worker_db
+
+            assert resolved.auth_delivery_encryption_key is not None
+            crypto = CryptoBox(resolved.auth_delivery_encryption_key.get_secret_value())
+            auth_repo = AuthRepository(mongo_db.db)
+            comm_service = CommunicationService(
+                mongo_db.db,
+                crypto,
+                max_attempts=resolved.auth_delivery_max_attempts,
+            )
+            auth_service = AuthService(
+                settings=resolved,
+                database=mongo_db,
+                repo=auth_repo,
+                comm=comm_service,
+                crypto=crypto,
+            )
+            email_sender = email_sender_override or build_email_sender(resolved)
+            sms_sender = sms_sender_override or build_sms_sender(resolved)
+            worker = CommunicationWorker(
+                worker_db.db,
+                crypto,
+                email_sender=email_sender,  # type: ignore[arg-type]
+                sms_sender=sms_sender,  # type: ignore[arg-type]
+                support_email=resolved.transactional_support_email,
+                email_provider_name=resolved.auth_email_provider,
+                sms_provider_name=resolved.auth_sms_provider,
+                poll_interval_seconds=resolved.auth_delivery_poll_interval_seconds,
+            )
+            app.state.auth_repo = auth_repo
+            app.state.auth_service = auth_service
+            app.state.communication_worker = worker
+            app.state.email_sender = email_sender
+            app.state.sms_sender = sms_sender
+
+            if resolved.communication_worker_enabled:
+                worker_task = asyncio.create_task(worker.run_forever(stop_event))
+
         try:
-            if settings.mongodb_enabled:
-                database = MongoDatabase(settings)
-                api.state.mongo_database = database
-                if not await database.connect():
-                    api.state.logger.warning(
-                        "MongoDB unavailable; database readiness is unavailable."
-                    )
             yield
         finally:
-            if database is not None:
-                await database.close()
+            if worker_task is not None:
+                stop_event.set()
+                worker_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await worker_task
+            if app.state.worker_mongo_database is not None:
+                await app.state.worker_mongo_database.close()
+            if app.state.mongo_database is not None:
+                await app.state.mongo_database.close()
 
-    api = FastAPI(
-        title=settings.app_name,
-        description=(
-            f"Health checks and opt-in passwordless authentication for the "
-            f"{settings.app_name} API."
-        ),
-        version=settings.app_version,
-        debug=settings.debug,
-        openapi_url="/openapi.json" if local else None,
+    app = FastAPI(
+        title=resolved.app_name,
+        version=resolved.app_version,
         lifespan=lifespan,
     )
-    api.state.logger = configure_logging(settings.log_level)
-    api.state.settings = settings
-    api.state.auth_email_provider = build_email_provider(settings)
-    api.state.auth_sms_provider = build_sms_provider(settings)
-    api.add_exception_handler(HTTPException, http_error)
-    api.add_exception_handler(RequestValidationError, validation_error)
-    api.add_exception_handler(DatabaseUnavailableError, database_error)
-    api.include_router(build_router(settings.api_prefix))
-    # Wrap sanitized failures as well as normal responses in the origin policy.
-    api.add_middleware(RequestLog)
-    api.add_middleware(
+
+    app.add_middleware(
         CORSMiddleware,
-        allow_origins=list(settings.cors_origins),
+        allow_origins=list(resolved.cors_origins),
+        allow_credentials=True,
         allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
         allow_headers=[
             "Authorization",
             "Content-Type",
             "X-CSRF-Token",
-            "Idempotency-Key",
+            "X-Registration-Token",
         ],
-        allow_credentials=True,
-        expose_headers=["X-Request-ID"],
     )
-    return api
 
+    @app.exception_handler(AuthError)
+    async def _auth_error_handler(_: Request, exc: AuthError) -> JSONResponse:
+        return JSONResponse(
+            status_code=exc.status_code,
+            content={"detail": exc.detail},
+        )
 
-if __name__ == "__main__":
-    config = Settings()
-    uvicorn.run(
-        create_app(config),
-        host=config.host,
-        port=config.port,
-        access_log=False,
-        log_level=config.log_level.lower(),
-    )
+    app.include_router(health_router, prefix=resolved.api_prefix)
+    app.include_router(auth_router, prefix=resolved.api_prefix)
+    return app

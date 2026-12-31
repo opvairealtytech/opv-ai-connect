@@ -1,7 +1,0 @@
-[
-  {"id":"en-1","locale":"en-IN","script":["hello","what are your opening hours?"],"expected":"offline fixture only; no language-quality claim"},
-  {"id":"hi-1","locale":"hi-IN","script":["नमस्ते","आपके खोलने का समय क्या है?"],"expected":"offline fixture only; no language-quality claim"},
-  {"id":"hinglish-1","locale":"hi-IN-Latn","script":["Hi, business hours kya hain?"],"expected":"offline fixture only; no language-quality claim"},
-  {"id":"te-1","locale":"te-IN","script":["నమస్కారం","మీ కార్యాలయ సమయం ఏమిటి?"],"expected":"offline fixture only; no language-quality claim"},
-  {"id":"te-en-1","locale":"te-IN-Latn","script":["Hello, office timings enti?"],"expected":"offline fixture only; no language-quality claim"}
-]

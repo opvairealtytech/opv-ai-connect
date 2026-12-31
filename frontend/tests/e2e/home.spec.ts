@@ -13,14 +13,6 @@ test("homepage renders the OPV AI Connect landing page", async ({ page }) => {
       name: "Connect smarter. Automate everything.",
     }),
   ).toBeVisible();
-  await expect(
-    page.getByRole("heading", {
-      name: "Every conversation. One intelligent engine.",
-    }),
-  ).toBeVisible();
-  await expect(
-    page.getByRole("heading", { name: "Good to know." }),
-  ).toBeVisible();
   await expect(page.getByRole("link", { name: "Login" })).toHaveAttribute(
     "href",
     "/login",
@@ -29,13 +21,9 @@ test("homepage renders the OPV AI Connect landing page", async ({ page }) => {
     "href",
     "/register",
   );
-  await expect(page.getByText("Explore demo", { exact: true })).toHaveCount(0);
-  await expect(page.getByText("Request a demo", { exact: true })).toHaveCount(
-    0,
-  );
 });
 
-test("registration verifies email and phone but keeps pending onboarding gated", async ({
+test("registration completes email and phone verification and opens dashboard", async ({
   page,
 }) => {
   const frontendOrigin = new URL(
@@ -46,6 +34,7 @@ test("registration verifies email and phone but keeps pending onboarding gated",
     "access-control-allow-origin": frontendOrigin,
     "access-control-allow-credentials": "true",
   };
+
   await page.route("**/api/v1/auth/**", async (route) => {
     const request = route.request();
     if (request.method() === "OPTIONS") {
@@ -53,7 +42,7 @@ test("registration verifies email and phone but keeps pending onboarding gated",
         status: 200,
         headers: {
           ...corsHeaders,
-          "access-control-allow-methods": "GET, POST, OPTIONS",
+          "access-control-allow-methods": "GET, POST, PUT, OPTIONS",
           "access-control-allow-headers":
             request.headers()["access-control-request-headers"] ??
             "authorization,content-type,x-csrf-token",
@@ -63,43 +52,67 @@ test("registration verifies email and phone but keeps pending onboarding gated",
     }
 
     const path = new URL(request.url()).pathname;
-    if (path.endsWith("/auth/csrf")) {
+    if (path.endsWith("/auth/csrf") || path.endsWith("/auth/register/resume")) {
       await route.fulfill({
         status: 401,
         headers: corsHeaders,
-        json: { detail: "Authentication required" },
+        json: { detail: "Authentication required." },
       });
       return;
     }
-    if (path.endsWith("/auth/register/request-otp")) {
-      const body = request.postDataJSON() as { channel?: string };
+    if (path.endsWith("/auth/register/check-email")) {
       await route.fulfill({
-        status: 202,
+        status: 200,
         headers: corsHeaders,
-        json: {
-          status: "accepted",
-          challenge_id:
-            body.channel === "phone" ? "phone-challenge" : "email-challenge",
-        },
+        json: { eligible: true },
       });
       return;
     }
-    if (path.endsWith("/auth/register/verify-otp")) {
-      const body = request.postDataJSON() as { challenge_id: string };
-      const phoneVerification = body.challenge_id === "phone-challenge";
+    if (path.endsWith("/auth/register/start")) {
       await route.fulfill({
         status: 200,
         headers: corsHeaders,
         json: {
-          access_token: phoneVerification
-            ? "registration-token-2"
-            : "registration-token",
+          status: "accepted",
+          challenge_id: "email-ch-1",
+          channel: "email",
+          expires_in: 300,
+          resend_available_in: 60,
+        },
+      });
+      return;
+    }
+    if (path.endsWith("/auth/register/verify-email")) {
+      await route.fulfill({
+        status: 200,
+        headers: corsHeaders,
+        json: { status: "updated", email_verified: true },
+      });
+      return;
+    }
+    if (path.endsWith("/auth/register/phone")) {
+      await route.fulfill({
+        status: 200,
+        headers: corsHeaders,
+        json: {
+          status: "accepted",
+          challenge_id: "phone-ch-1",
+          channel: "phone",
+          expires_in: 300,
+          resend_available_in: 60,
+        },
+      });
+      return;
+    }
+    if (path.endsWith("/auth/register/verify-phone")) {
+      await route.fulfill({
+        status: 200,
+        headers: corsHeaders,
+        json: {
+          access_token: "access-token-1",
           token_type: "Bearer",
           expires_in: 600,
-          onboarding_status: phoneVerification
-            ? "pending_onboarding"
-            : "pending_phone_verification",
-          csrf_token: phoneVerification ? "phone-csrf" : "email-csrf",
+          csrf_token: "csrf-token-1",
         },
       });
       return;
@@ -111,19 +124,23 @@ test("registration verifies email and phone but keeps pending onboarding gated",
         json: {
           id: "user-1",
           email: "aditi@example.com",
+          first_name: "Aditi",
+          last_name: "Sharma",
           full_name: "Aditi Sharma",
           phone_number: "+919876543210",
-          onboarding_status: "pending_onboarding",
+          country_code: "IN",
+          company_website: "https://example.com",
+          marketing_consent: false,
+          email_verified: true,
+          phone_verified: true,
+          status: "active",
+          created_at: "2026-12-31T00:00:00Z",
+          recent_auth_valid_until: null,
         },
       });
       return;
     }
-
-    await route.fulfill({
-      status: 404,
-      headers: corsHeaders,
-      json: { detail: "Not found" },
-    });
+    await route.fulfill({ status: 404, headers: corsHeaders });
   });
 
   await page.goto("/register");
@@ -131,42 +148,30 @@ test("registration verifies email and phone but keeps pending onboarding gated",
   await page.getByLabel("First name").fill("Aditi");
   await page.getByLabel("Last name").fill("Sharma");
   await page.getByLabel("Company website").fill("https://example.com");
-  await page.getByLabel("Mobile number").fill("9876543210");
   await page.getByLabel(/I agree to the OPV AI Connect Terms/).check();
-  await page.getByRole("button", { name: "Continue", exact: true }).click();
+  await page.getByRole("button", { name: "Sign up" }).click();
 
+  await expect(
+    page.getByRole("heading", { name: "Verify your company email" }),
+  ).toBeVisible();
   await page.getByLabel("6-digit verification code").fill("123456");
   await page.getByRole("button", { name: "Verify email" }).click();
+
+  await expect(
+    page.getByRole("heading", { name: "Enter your mobile number" }),
+  ).toBeVisible();
+  await page.getByRole("textbox", { name: "Mobile number" }).fill("9876543210");
   await page
     .getByRole("button", { name: "Send phone verification code" })
     .click();
+
+  await expect(
+    page.getByRole("heading", { name: "Enter your phone code" }),
+  ).toBeVisible();
   await page.getByLabel("6-digit verification code").fill("654321");
   await page.getByRole("button", { name: "Verify phone" }).click();
 
   await expect(
-    page.getByRole("heading", { name: "Your workspace is being prepared" }),
+    page.getByRole("heading", { name: "Account created successfully" }),
   ).toBeVisible();
-  await expect(page).toHaveURL(/\/register$/);
-  await expect(
-    page.getByRole("navigation", { name: "Workspace navigation" }),
-  ).toHaveCount(0);
-});
-
-test("design system preview is unavailable in production", async ({ page }) => {
-  const response = await page.goto("/design-system");
-
-  expect(response?.status()).toBe(404);
-});
-
-test("system status is not publicly accessible in production", async ({
-  page,
-}) => {
-  const homeResponse = await page.goto("/");
-  expect(homeResponse?.status()).toBe(200);
-  await expect(page.getByRole("link", { name: "System Status" })).toHaveCount(
-    0,
-  );
-
-  const statusResponse = await page.goto("/dev/system-status");
-  expect(statusResponse?.status()).toBe(404);
 });

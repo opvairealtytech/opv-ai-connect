@@ -34,6 +34,7 @@ import {
 } from "lucide-react";
 import { useAppDispatch, useAppSelector } from "@/lib/redux/hooks";
 import { signOut } from "@/lib/redux/auth-slice";
+import { AccountSecurityPanel } from "@/features/auth/account-security-panel";
 import "./dashboard.css";
 
 type ChannelId = "sms" | "whatsapp" | "email" | "agents" | "telephone";
@@ -48,7 +49,8 @@ type WorkspaceView =
   | { kind: "numbers"; page: NumberPage }
   | { kind: "broadcast"; page: BroadcastPage }
   | { kind: "analysis"; page: AnalysisPage }
-  | { kind: "utility"; page: UtilityPage };
+  | { kind: "utility"; page: UtilityPage }
+  | { kind: "account" };
 
 type Channel = {
   id: ChannelId;
@@ -1839,7 +1841,9 @@ export function PrototypeDashboard() {
                 : "Templates"
               : view.kind === "analysis"
                 ? `Analysis / ${analysisItems.find((item) => item.id === view.page)?.label ?? "Dashboard"}`
-                : utilityTitles[view.page];
+                : view.kind === "account"
+                  ? "Account & Security"
+                  : utilityTitles[view.page];
 
   return (
     <main className="workspace-app">
@@ -2029,6 +2033,13 @@ export function PrototypeDashboard() {
             <FileText aria-hidden="true" size={17} />
             <span>Content</span>
           </NavigationButton>
+          <NavigationButton
+            active={view.kind === "account"}
+            onClick={() => navigate({ kind: "account" })}
+          >
+            <ShieldCheck aria-hidden="true" size={17} />
+            <span>Account &amp; Security</span>
+          </NavigationButton>
         </nav>
 
         <div className="workspace-sidebar__bottom">
@@ -2164,6 +2175,9 @@ export function PrototypeDashboard() {
               onNotify={notify}
               page={view.page}
             />
+          )}
+          {view.kind === "account" && (
+            <AccountSecurityPanel onNotify={notify} />
           )}
         </div>
       </section>
