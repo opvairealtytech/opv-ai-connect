@@ -1,0 +1,20 @@
+.people-page { color: #143c34; display: grid; gap: 20px; }
+.people-page h1 { margin: 0; font-size: 2rem; font-weight: 600; }
+.people-page h2 { font-size: 1.15rem; margin: 0; }
+.people-page p { margin: 6px 0; color: #48665d; }
+.people-tabs, .people-heading, .people-actions, .people-pages, .people-search { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.people-heading { justify-content: space-between; }
+.people-layout { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.1fr); gap: 20px; }
+.people-panel { background: #fff; border: 1px solid #dce6e0; border-radius: 14px; padding: 22px; min-width: 0; display: flex; flex-direction: column; gap: 14px; }
+.people-page button { border: 1px solid #ceded6; border-radius: 8px; padding: 10px 14px; background: #fff; color: #134e3c; font-weight: 600; cursor: pointer; }
+.people-page button[aria-pressed="true"], .people-page button[type="submit"], .people-heading button { background: #0c5944; color: #fff; border-color: #0c5944; }
+.people-page button:disabled { opacity: .55; cursor: not-allowed; }
+.people-page input, .people-page select, .people-page textarea { border: 1px solid #cfded6; border-radius: 8px; padding: 11px 12px; color: #143c34; background: #fff; width: 100%; font: inherit; }
+.people-search input { flex: 1; min-width: 120px; }
+.people-list { padding: 0; margin: 0; list-style: none; display: grid; gap: 8px; }
+.people-list button { text-align: left; width: 100%; display: grid; gap: 4px; overflow-wrap: anywhere; }
+.people-list small { font-weight: 400; }
+.people-editor { display: grid; gap: 14px; }
+.people-editor label { display: grid; gap: 6px; font-weight: 600; }
+.people-page .people-error { background: #fff0ee; color: #a52620; border-radius: 8px; padding: 12px; }
+@media (max-width: 850px) { .people-layout { grid-template-columns: 1fr; } }

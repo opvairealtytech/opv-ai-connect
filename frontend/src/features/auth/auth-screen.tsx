@@ -9,7 +9,6 @@ import { useAppDispatch, useAppSelector } from "@/lib/redux/hooks";
 import {
   requestLoginOtp,
   setAuthFlow,
-  signOut,
   verifyLoginOtp,
 } from "@/lib/redux/auth-slice";
 import type { OtpChannel } from "./auth-api";
@@ -31,7 +30,9 @@ export function AuthScreen() {
   }, [dispatch]);
 
   useEffect(() => {
-    if (user?.onboardingStatus === "completed") router.replace("/dashboard");
+    if (user) {
+      router.replace("/dashboard");
+    }
   }, [router, user]);
 
   async function submitContact(event: FormEvent<HTMLFormElement>) {
@@ -48,9 +49,7 @@ export function AuthScreen() {
     event.preventDefault();
     const result = await dispatch(verifyLoginOtp(code.trim()));
     if (verifyLoginOtp.fulfilled.match(result)) {
-      if (result.payload.user.onboardingStatus === "completed") {
-        router.replace("/dashboard");
-      }
+      router.replace("/dashboard");
     }
   }
 
@@ -95,33 +94,7 @@ export function AuthScreen() {
             <ArrowLeft aria-hidden="true" size={15} /> Back to home
           </Link>
 
-          {user && user.onboardingStatus !== "completed" ? (
-            <div className="auth-success" role="status">
-              <span className="auth-success__icon">
-                <ShieldCheck aria-hidden="true" size={23} />
-              </span>
-              <p className="auth-eyebrow">ACCOUNT VERIFIED</p>
-              <h2 id="auth-heading">Workspace setup is pending</h2>
-              <p>
-                Your email and phone are verified. Dashboard access will be
-                available after your organization completes onboarding.
-              </p>
-              <p>{user.email}</p>
-              {error && (
-                <p className="auth-error" role="alert">
-                  {error}
-                </p>
-              )}
-              <button
-                className="auth-button auth-button--primary"
-                disabled={isBusy}
-                onClick={() => void dispatch(signOut())}
-                type="button"
-              >
-                {isBusy ? "Signing out…" : "Sign out"}
-              </button>
-            </div>
-          ) : phase === "code" ? (
+          {phase === "code" ? (
             <>
               <p className="auth-eyebrow">VERIFY YOUR ACCOUNT</p>
               <h2 id="auth-heading">Enter your verification code</h2>
@@ -153,7 +126,7 @@ export function AuthScreen() {
                 )}
                 <button
                   className="auth-button auth-button--primary"
-                  disabled={isBusy}
+                  disabled={isBusy || code.length !== 6}
                   type="submit"
                 >
                   {status === "verifying"
@@ -186,9 +159,10 @@ export function AuthScreen() {
                 <label htmlFor="login-channel">Send code to</label>
                 <select
                   id="login-channel"
-                  onChange={(event) =>
-                    setSelectedChannel(event.target.value as OtpChannel)
-                  }
+                  onChange={(event) => {
+                    setSelectedChannel(event.target.value as OtpChannel);
+                    setContact("");
+                  }}
                   value={selectedChannel}
                 >
                   <option value="email">Email</option>
@@ -206,7 +180,7 @@ export function AuthScreen() {
                   placeholder={
                     selectedChannel === "email"
                       ? "you@company.com"
-                      : "+447700900123"
+                      : "+919876543210"
                   }
                   required
                   type={selectedChannel === "email" ? "email" : "tel"}

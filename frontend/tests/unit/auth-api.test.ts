@@ -2,16 +2,23 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   authClient,
   bootstrapCsrf,
+  changeRegistrationEmail,
+  changeRegistrationPhone,
+  checkRegistrationEmail,
   getCurrentUser,
+  logoutAllSessions,
   logoutSession,
-  requestLoginOtp,
-  requestRegistrationOtp,
-  requestRegistrationPhoneOtp,
   refreshSession,
+  requestLoginOtp,
+  requestRegistrationPhoneOtp,
+  resendRegistrationOtp,
+  resumeRegistration,
+  startRegistration,
+  updateRegistrationDetails,
   verifyLoginOtp,
-  verifyRegistrationOtp,
+  verifyRegistrationEmailOtp,
+  verifyRegistrationPhoneOtp,
 } from "@/features/auth/auth-api";
-import { ApiError } from "@/lib/api/errors";
 
 beforeEach(() => {
   vi.stubEnv("NEXT_PUBLIC_API_BASE_URL", "http://localhost:8000/api/v1");
@@ -19,215 +26,222 @@ beforeEach(() => {
 });
 
 describe("authentication API client", () => {
-  it("submits backend registration fields with credentialed Axios requests", async () => {
-    const post = vi.spyOn(authClient, "post").mockResolvedValue({
-      data: { status: "accepted", challenge_id: "opaque-email-id" },
-    } as never);
+  it("checks email eligibility and starts registration", async () => {
+    const post = vi
+      .spyOn(authClient, "post")
+      .mockResolvedValueOnce({ data: { eligible: true } } as never)
+      .mockResolvedValueOnce({
+        data: {
+          status: "accepted",
+          challenge_id: "email-ch-1",
+          channel: "email",
+          expires_in: 300,
+          resend_available_in: 60,
+        },
+      } as never);
 
-    await expect(
-      requestRegistrationOtp({
+    await expect(checkRegistrationEmail("casey@example.org")).resolves.toEqual({
+      eligible: true,
+      message: undefined,
+    });
+
+    const challenge = await startRegistration({
+      email: "casey@example.org",
+      first_name: "Casey",
+      last_name: "Customer",
+      country_code: "GB",
+      company_website: "https://example.org",
+      marketing_consent: false,
+      terms_accepted: true,
+    });
+    expect(challenge.challenge_id).toBe("email-ch-1");
+    expect(authClient.defaults.withCredentials).toBe(true);
+    expect(post).toHaveBeenLastCalledWith(
+      "/auth/register/start",
+      expect.objectContaining({
+        email: "casey@example.org",
+        terms_accepted: true,
+      }),
+      expect.objectContaining({ baseURL: "http://localhost:8000/api/v1" }),
+    );
+  });
+
+  it("supports registration resume, detail edit, email/phone changes, and completion", async () => {
+    vi.spyOn(authClient, "get").mockResolvedValueOnce({
+      data: {
+        step: "phone",
         email: "casey@example.org",
         first_name: "Casey",
         last_name: "Customer",
-        country_code: "GB",
+        country_code: "IN",
         company_website: "https://example.org",
         marketing_consent: false,
-        terms_accepted: true,
-      }),
-    ).resolves.toBe("opaque-email-id");
-
-    expect(authClient.defaults.withCredentials).toBe(true);
-    expect(post).toHaveBeenCalledWith(
-      "/auth/register/request-otp",
-      expect.objectContaining({
-        email: "casey@example.org",
-        terms_accepted: true,
-      }),
-      expect.objectContaining({
-        baseURL: "http://localhost:8000/api/v1",
-      }),
-    );
-  });
-
-  it("sends phone verification requests and tokens with the registration bearer", async () => {
-    const post = vi.spyOn(authClient, "post").mockResolvedValue({
-      data: { status: "accepted", challenge_id: "opaque-phone-id" },
-    } as never);
-
-    await requestRegistrationPhoneOtp(
-      "registration-token",
-      "GB",
-      "+447700900123",
-    );
-    expect(post).toHaveBeenCalledWith(
-      "/auth/register/request-otp",
-      {
-        channel: "phone",
-        country_code: "GB",
-        phone_number: "+447700900123",
-      },
-      expect.objectContaining({
-        headers: { Authorization: "Bearer registration-token" },
-      }),
-    );
-
-    post.mockResolvedValueOnce({
-      data: {
-        access_token: "next-token",
-        token_type: "Bearer",
-        expires_in: 600,
-        onboarding_status: "pending_onboarding",
-        csrf_token: "csrf-value",
+        email_verified: true,
+        phone_number: null,
+        phone_verified: false,
+        email_challenge_id: null,
+        phone_challenge_id: null,
+        resend_available_in: 0,
       },
     } as never);
-    await verifyRegistrationOtp(
-      "opaque-phone-id",
-      "012345",
-      "registration-token",
-    );
-    expect(post).toHaveBeenLastCalledWith(
-      "/auth/register/verify-otp",
-      { challenge_id: "opaque-phone-id", code: "012345" },
-      expect.objectContaining({
-        headers: { Authorization: "Bearer registration-token" },
+    const draft = await resumeRegistration();
+    expect(draft.step).toBe("phone");
+
+    const put = vi
+      .spyOn(authClient, "put")
+      .mockResolvedValueOnce({ data: { email_verified: true } } as never);
+    await expect(
+      updateRegistrationDetails({
+        first_name: "Casey",
+        last_name: "Updated",
+        country_code: "IN",
+        company_website: "https://example.org",
+        marketing_consent: true,
       }),
-    );
-  });
-
-  it("uses the channel-discriminated phone login request contract", async () => {
-    const post = vi.spyOn(authClient, "post").mockResolvedValue({
-      data: { status: "accepted", challenge_id: "opaque-login-id" },
-    } as never);
-
-    await requestLoginOtp("phone", "+447700900123");
-    expect(post).toHaveBeenCalledWith(
-      "/auth/login/request-otp",
-      { channel: "phone", phone_number: "+447700900123" },
+    ).resolves.toEqual({ email_verified: true });
+    expect(put).toHaveBeenCalledWith(
+      "/auth/register/details",
+      expect.any(Object),
       expect.any(Object),
     );
+
+    const post = vi
+      .spyOn(authClient, "post")
+      .mockResolvedValueOnce({
+        data: { email_verified: true },
+      } as never)
+      .mockResolvedValueOnce({
+        data: {
+          status: "accepted",
+          challenge_id: "email-ch-2",
+          channel: "email",
+          expires_in: 300,
+          resend_available_in: 60,
+        },
+      } as never)
+      .mockResolvedValueOnce({
+        data: {
+          status: "accepted",
+          challenge_id: "phone-ch-1",
+          channel: "phone",
+          expires_in: 300,
+          resend_available_in: 60,
+        },
+      } as never)
+      .mockResolvedValueOnce({
+        data: {
+          status: "accepted",
+          challenge_id: "phone-ch-2",
+          channel: "phone",
+          expires_in: 300,
+          resend_available_in: 60,
+        },
+      } as never)
+      .mockResolvedValueOnce({
+        data: {
+          status: "accepted",
+          challenge_id: "phone-ch-2",
+          channel: "phone",
+          expires_in: 300,
+          resend_available_in: 60,
+        },
+      } as never)
+      .mockResolvedValueOnce({
+        data: {
+          access_token: "access-1",
+          token_type: "Bearer",
+          expires_in: 600,
+          csrf_token: "csrf-1",
+        },
+      } as never);
+
+    await verifyRegistrationEmailOtp("email-ch-1", "123456");
+    await changeRegistrationEmail("new@example.org");
+    await requestRegistrationPhoneOtp("IN", "9876543210");
+    await changeRegistrationPhone("IN", "9876543211");
+    await resendRegistrationOtp("phone");
+    const tokens = await verifyRegistrationPhoneOtp("phone-ch-2", "654321");
+    expect(tokens.access_token).toBe("access-1");
+    expect(post).toHaveBeenCalledTimes(6);
   });
 
-  it("surfaces the backend error envelope instead of hiding the message", async () => {
-    const post = vi.spyOn(authClient, "post").mockRejectedValue({
+  it("handles login, refresh, profile, logout, and backend error messages", async () => {
+    const post = vi
+      .spyOn(authClient, "post")
+      .mockResolvedValueOnce({
+        data: {
+          status: "accepted",
+          challenge_id: "login-ch-1",
+          channel: "phone",
+          expires_in: 300,
+          resend_available_in: 60,
+        },
+      } as never)
+      .mockResolvedValueOnce({
+        data: {
+          access_token: "access-2",
+          token_type: "Bearer",
+          expires_in: 600,
+          csrf_token: "csrf-2",
+        },
+      } as never)
+      .mockResolvedValueOnce({ data: { csrf_token: "csrf-3" } } as never)
+      .mockResolvedValueOnce({
+        data: {
+          access_token: "access-3",
+          token_type: "Bearer",
+          expires_in: 600,
+          csrf_token: "csrf-4",
+        },
+      } as never)
+      .mockResolvedValueOnce({ data: undefined } as never)
+      .mockResolvedValueOnce({ data: undefined } as never);
+
+    const loginCh = await requestLoginOtp("phone", "+919876543210");
+    expect(loginCh.challenge_id).toBe("login-ch-1");
+    const loginTokens = await verifyLoginOtp("login-ch-1", "123456");
+    expect(loginTokens.access_token).toBe("access-2");
+    await expect(bootstrapCsrf()).resolves.toEqual({ csrf_token: "csrf-3" });
+    await expect(refreshSession("csrf-3")).resolves.toMatchObject({
+      access_token: "access-3",
+    });
+    await logoutSession("access-3", "csrf-4");
+    await logoutAllSessions("access-3", "csrf-4");
+    expect(post).toHaveBeenCalledTimes(6);
+
+    vi.spyOn(authClient, "get").mockResolvedValueOnce({
+      data: {
+        id: "u1",
+        email: "u1@example.com",
+        first_name: "U",
+        last_name: "One",
+        full_name: "U One",
+        phone_number: "+919876543210",
+        country_code: "IN",
+        company_website: "https://example.com",
+        marketing_consent: false,
+        email_verified: true,
+        phone_verified: true,
+        status: "active",
+        created_at: "2026-12-31T00:00:00Z",
+        recent_auth_valid_until: null,
+      },
+    } as never);
+    const me = await getCurrentUser("access-3");
+    expect(me.full_name).toBe("U One");
+
+    vi.spyOn(authClient, "post").mockRejectedValueOnce({
       isAxiosError: true,
       message: "Request failed",
       response: {
-        status: 422,
+        status: 409,
         data: {
-          error: {
-            message: "Invalid mobile number for country",
-          },
+          detail: "This email already exists. Use another email or log in.",
         },
       },
     });
-
-    await expect(requestLoginOtp("phone", "invalid")).rejects.toMatchObject({
-      name: "ApiError",
-      message: "Invalid mobile number for country",
-      status: 422,
-    } satisfies Partial<ApiError>);
-    expect(post).toHaveBeenCalledOnce();
-  });
-
-  it("uses the cookie and CSRF contract for session recovery and logout", async () => {
-    const post = vi.spyOn(authClient, "post").mockResolvedValue({
-      data: { csrf_token: "csrf-cookie-value" },
-    } as never);
-    const get = vi.spyOn(authClient, "get").mockResolvedValue({
-      data: {
-        id: "user-1",
-        email: "member@example.org",
-        full_name: "Member One",
-        phone_number: null,
-        onboarding_status: "completed",
-      },
-    } as never);
-
-    await bootstrapCsrf();
-    expect(post).toHaveBeenLastCalledWith(
-      "/auth/csrf",
-      undefined,
-      expect.objectContaining({ baseURL: "http://localhost:8000/api/v1" }),
-    );
-
-    post.mockResolvedValueOnce({
-      data: {
-        access_token: "refreshed-token",
-        token_type: "Bearer",
-        expires_in: 600,
-        onboarding_status: "completed",
-        csrf_token: "rotated-csrf",
-      },
-    } as never);
-    await refreshSession("csrf-cookie-value");
-    expect(post).toHaveBeenLastCalledWith(
-      "/auth/refresh",
-      undefined,
-      expect.objectContaining({
-        headers: { "X-CSRF-Token": "csrf-cookie-value" },
-      }),
-    );
-
-    await getCurrentUser("refreshed-token");
-    expect(get).toHaveBeenCalledWith(
-      "/auth/me",
-      expect.objectContaining({
-        headers: { Authorization: "Bearer refreshed-token" },
-      }),
-    );
-
-    await logoutSession("refreshed-token", "rotated-csrf");
-    expect(post).toHaveBeenLastCalledWith(
-      "/auth/logout",
-      undefined,
-      expect.objectContaining({
-        headers: {
-          Authorization: "Bearer refreshed-token",
-          "X-CSRF-Token": "rotated-csrf",
-        },
-      }),
-    );
-    expect(authClient.defaults.withCredentials).toBe(true);
-  });
-
-  it("rejects malformed OTP and token responses", async () => {
-    const post = vi.spyOn(authClient, "post").mockResolvedValue({
-      data: { status: "accepted", challenge_id: null },
-    } as never);
-    await expect(
-      requestRegistrationOtp({
-        email: "member@example.org",
-        first_name: "Member",
-        last_name: "One",
-        country_code: "GB",
-        company_website: "https://example.org",
-        marketing_consent: false,
-        terms_accepted: true,
-      }),
-    ).rejects.toMatchObject({
-      kind: "invalid_response",
-    });
-
-    post.mockResolvedValueOnce({
-      data: { access_token: "", token_type: "Bearer" },
-    } as never);
-    await expect(verifyLoginOtp("opaque-id", "123456")).rejects.toMatchObject({
-      kind: "invalid_response",
-    });
-  });
-
-  it("preserves accepted login requests without a challenge to avoid account disclosure", async () => {
-    const post = vi.spyOn(authClient, "post").mockResolvedValue({
-      data: { status: "accepted", challenge_id: null },
-    } as never);
-
-    await expect(
-      requestLoginOtp("email", "unknown@example.org"),
-    ).resolves.toBeNull();
-    expect(post).toHaveBeenCalledWith(
-      "/auth/login/request-otp",
-      { channel: "email", email: "unknown@example.org" },
-      expect.any(Object),
+    await expect(checkRegistrationEmail("dup@example.com")).rejects.toThrow(
+      "This email already exists. Use another email or log in.",
     );
   });
 });
