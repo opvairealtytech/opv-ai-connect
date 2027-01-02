@@ -89,6 +89,20 @@ class Settings(BaseSettings):
     auth_delivery_max_attempts: int = Field(default=5, ge=1, le=10)
     auth_delivery_poll_interval_seconds: float = Field(default=1.0, ge=0.2, le=30.0)
 
+    # AI Intelligence Engine
+    ai_runtime_enabled: bool = False
+    ai_llm_provider: Literal["openai", "gemini", "mock"] = "openai"
+    ai_llm_model: str = "gpt-4o"
+    openai_api_key: SecretStr | None = None
+    gemini_api_key: SecretStr | None = None
+    ai_request_timeout_seconds: float = Field(default=30.0, ge=5.0, le=120.0)
+    ai_max_output_tokens: int = Field(default=800, ge=64, le=4096)
+    ai_max_tool_rounds: int = Field(default=3, ge=1, le=5)
+    ai_max_history_messages: int = Field(default=16, ge=2, le=40)
+    ai_max_concurrent_executions: int = Field(default=10, ge=1, le=100)
+    ai_rate_limit_window_seconds: int = Field(default=900, ge=60, le=3600)
+    ai_rate_limit_workspace_max: int = Field(default=60, ge=1, le=1000)
+
     @property
     def cookie_secure(self) -> bool:
         if self.auth_cookie_secure is not None:
@@ -129,6 +143,23 @@ class Settings(BaseSettings):
                     "TWOFACTOR_API_KEY and TWOFACTOR_TEMPLATE_NAME are required "
                     "when AUTH_SMS_PROVIDER=2factor"
                 )
+        if self.ai_runtime_enabled and self.ai_llm_provider == "openai":
+            if self.openai_api_key is None:
+                raise ValueError(
+                    "OPENAI_API_KEY is required when AI_RUNTIME_ENABLED=true "
+                    "and AI_LLM_PROVIDER=openai"
+                )
+        if self.ai_runtime_enabled and self.ai_llm_provider == "gemini":
+            if self.gemini_api_key is None:
+                raise ValueError(
+                    "GEMINI_API_KEY is required when AI_RUNTIME_ENABLED=true "
+                    "and AI_LLM_PROVIDER=gemini"
+                )
+            if not self.ai_llm_model.strip():
+                raise ValueError(
+                    "AI_LLM_MODEL is required when AI_RUNTIME_ENABLED=true "
+                    "and AI_LLM_PROVIDER=gemini"
+                )
         return self
 
 
@@ -139,6 +170,11 @@ _REDACT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
         r"\1[REDACTED]\2[REDACTED]",
     ),
     (re.compile(r"(re_[A-Za-z0-9_]{8,})"), "[REDACTED_RESEND_KEY]"),
+    (re.compile(r"(AIza[0-9A-Za-z_-]{20,})"), "[REDACTED_GEMINI_KEY]"),
+    (
+        re.compile(r"(x-goog-api-key\s*[:=]\s*)\S+", re.IGNORECASE),
+        r"\1[REDACTED]",
+    ),
     (
         re.compile(r"\b(code|otp|token|secret|password)\s*[:=]\s*\S+", re.IGNORECASE),
         r"\1=[REDACTED]",

@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, type ReactNode } from "react";
+import { Fragment, useEffect, useState, type ReactNode } from "react";
 import Link from "next/link";
 import {
   ArrowRight,
@@ -8,13 +8,10 @@ import {
   BookOpen,
   Bot,
   Check,
-  ChevronDown,
   ChevronRight,
   CircleHelp,
   Code2,
   CreditCard,
-  Download,
-  Filter,
   FileText,
   LayoutDashboard,
   LogOut,
@@ -24,33 +21,54 @@ import {
   MessageCircle,
   Network,
   PhoneCall,
-  RotateCcw,
   Search,
   ShieldCheck,
   Smartphone,
   Users,
+  Workflow,
   X,
   type LucideIcon,
 } from "lucide-react";
 import { useAppDispatch, useAppSelector } from "@/lib/redux/hooks";
 import { signOut } from "@/lib/redux/auth-slice";
 import { AccountSecurityPanel } from "@/features/auth/account-security-panel";
+import { AgentWorkspace } from "@/features/agents/agent-workspace";
+import { ChannelProductWorkspace } from "@/features/communication/channel-product-workspace";
+import {
+  communicationApi,
+  type ChannelProductType,
+  type WorkspaceReadiness,
+} from "@/features/communication/communication-api";
+import { KnowledgeWorkspace } from "@/features/knowledge/knowledge-workspace";
+import { PeopleWorkspace } from "@/features/people/people-workspace";
+import type { AuthUser } from "@/features/auth/auth-api";
+import { useWorkspaces } from "@/features/workspaces/use-workspaces";
+import { WorkspaceSwitcher, WorkspacesPage } from "@/features/workspaces/workspace-controls";
 import "./dashboard.css";
 
-type ChannelId = "sms" | "whatsapp" | "email" | "agents" | "telephone";
-type AnalysisPage = "dashboard" | "reports" | "logs" | "export";
+type ChannelId = "sms" | "whatsapp" | "email" | "telephone";
 type NumberPage = "numbers" | "requests" | "compliance";
-type BroadcastPage = "broadcasts" | "templates";
-type UtilityPage = "guide" | "developer" | "people" | "content" | "pricing";
+type UtilityPage = "guide" | "developer" | "content" | "pricing";
+type UnavailableFeature =
+  | "conversations"
+  | "automations"
+  | "campaigns"
+  | "templates"
+  | "reports";
 type WorkspaceView =
   | { kind: "overview" }
+  | { kind: "product"; product: ChannelProductType }
+  | { kind: "ai_employees" }
+  | { kind: "customers" }
+  | { kind: "knowledge" }
   | { kind: "channels" }
   | { kind: "channel"; id: ChannelId; stage: "purpose" | "setup" }
   | { kind: "numbers"; page: NumberPage }
-  | { kind: "broadcast"; page: BroadcastPage }
-  | { kind: "analysis"; page: AnalysisPage }
+  | { kind: "team" }
+  | { kind: "feature_unavailable"; feature: UnavailableFeature }
   | { kind: "utility"; page: UtilityPage }
-  | { kind: "account" };
+  | { kind: "account" }
+  | { kind: "workspaces" };
 
 type Channel = {
   id: ChannelId;
@@ -208,46 +226,6 @@ const channelList: Channel[] = [
     ],
   },
   {
-    id: "agents",
-    name: "AI Agents",
-    shortName: "AI Agents",
-    description:
-      "Build helpful AI assistants for common customer conversations.",
-    icon: Bot,
-    color: "violet",
-    useCases: [
-      {
-        id: "support",
-        title: "Customer support",
-        description: "Answer common questions using your business knowledge.",
-      },
-      {
-        id: "lead-follow-up",
-        title: "Lead follow-up",
-        description: "Help new enquiries find the right next step.",
-      },
-      {
-        id: "transactions",
-        title: "Appointment assistance",
-        description: "Guide customers through booking and service updates.",
-      },
-    ],
-    requirements: [
-      {
-        title: "Choose what the agent helps with",
-        description: "Start with one clear task and a well-defined audience.",
-      },
-      {
-        title: "Add trusted business information",
-        description: "Prepare the answers, policies, and guidance it can use.",
-      },
-      {
-        title: "Review and test responses",
-        description: "Check example conversations before sharing an agent.",
-      },
-    ],
-  },
-  {
     id: "telephone",
     name: "Cloud Telephone",
     shortName: "Cloud Telephone",
@@ -288,23 +266,50 @@ const channelById: Record<ChannelId, Channel> = {
   sms: channelList[0],
   whatsapp: channelList[1],
   email: channelList[2],
-  agents: channelList[3],
-  telephone: channelList[4],
+  telephone: channelList[3],
 };
 
-const analysisItems: { id: AnalysisPage; label: string }[] = [
-  { id: "dashboard", label: "Dashboard" },
-  { id: "reports", label: "Reports" },
-  { id: "logs", label: "Logs" },
-  { id: "export", label: "Export" },
-];
+const unavailableFeatureDetails: Record<
+  UnavailableFeature,
+  { eyebrow: string; title: string; description: string; detail: string }
+> = {
+  conversations: {
+    eyebrow: "CONVERSATIONS",
+    title: "Conversations",
+    description: "View and manage customer enquiries across phone, WhatsApp, SMS, email, and website chat.",
+    detail: "Live conversation routing and inbox history are not connected yet. No simulated conversations are shown.",
+  },
+  automations: {
+    eyebrow: "AUTOMATIONS",
+    title: "Automations",
+    description: "Coordinate follow-ups, appointment workflows, and team handovers.",
+    detail: "Workflow automation rules are not connected yet. Configure your AI Employees and Customers first.",
+  },
+  campaigns: {
+    eyebrow: "CAMPAIGNS",
+    title: "Campaigns",
+    description: "Run omnichannel WhatsApp, SMS, and email campaigns independently of AI employees.",
+    detail: "Campaign delivery and consent-verified outreach are not connected yet.",
+  },
+  templates: {
+    eyebrow: "TEMPLATES",
+    title: "Templates",
+    description: "Manage approved WhatsApp, SMS, and email message templates.",
+    detail: "Template authoring and provider approval sync are not connected yet.",
+  },
+  reports: {
+    eyebrow: "REPORTS",
+    title: "Reports",
+    description: "Review real conversation volume, response outcomes, and team activity.",
+    detail: "Reporting will populate automatically once live channels and AI runtimes are connected.",
+  },
+};
 
 const utilityTitles: Record<UtilityPage, string> = {
   guide: "Guide",
-  developer: "Developer tools",
-  people: "People",
+  developer: "Developer APIs",
   content: "Content",
-  pricing: "Pricing",
+  pricing: "Billing & Usage",
 };
 
 function NavigationButton({
@@ -352,14 +357,39 @@ function PageIntro({
 }
 
 function OverviewView({
-  setupCount,
+  workspaceId,
+  token,
   onNavigate,
-  onOpenChannel,
 }: {
-  setupCount: number;
+  workspaceId: string;
+  token: string | null;
   onNavigate: (view: WorkspaceView) => void;
-  onOpenChannel: (id: ChannelId) => void;
 }) {
+  const [readiness, setReadiness] = useState<WorkspaceReadiness | null>(null);
+
+  useEffect(() => {
+    if (!token) return;
+    let active = true;
+    communicationApi
+      .readiness(token, workspaceId)
+      .then((res) => {
+        if (active) setReadiness(res);
+      })
+      .catch(() => {
+        // Keep overview resilient when offline in unit tests
+      });
+    return () => {
+      active = false;
+    };
+  }, [token, workspaceId]);
+
+  const productLabels: Record<ChannelProductType, { name: string; action: string }> = {
+    whatsapp: { name: "WhatsApp", action: "Send WhatsApp message" },
+    sms: { name: "SMS", action: "Send SMS" },
+    email: { name: "Email", action: "Send email" },
+    telephony: { name: "Cloud Telephony", action: "Manage business calls" },
+  };
+
   return (
     <div className="workspace-page">
       <section
@@ -370,65 +400,114 @@ function OverviewView({
           <span className="welcome-panel__icon">
             <MessageCircle aria-hidden="true" size={22} />
           </span>
-          <p className="workspace-eyebrow">YOUR NEXT STEP</p>
-          <h2 id="getting-started-heading">Connect your first channel</h2>
+          <p className="workspace-eyebrow">OMNICHANNEL PLATFORM</p>
+          <h2 id="getting-started-heading">
+            Communication products &amp; AI employees
+          </h2>
           <p>
-            Choose how you want to reach customers. We’ll show you what you need
-            before you start.
+            Use WhatsApp, SMS, Email, and Cloud Telephony independently, or pair
+            them with AI Employees and shared Customer data.
           </p>
-          <button
-            className="workspace-button workspace-button--primary"
-            onClick={() => onNavigate({ kind: "channels" })}
-            type="button"
-          >
-            Browse channels <ArrowRight aria-hidden="true" size={16} />
-          </button>
+          <div style={{ display: "flex", gap: "0.6rem", flexWrap: "wrap" }}>
+            <button
+              className="workspace-button workspace-button--primary"
+              onClick={() => onNavigate({ kind: "product", product: "whatsapp" })}
+              type="button"
+            >
+              Send WhatsApp message <ArrowRight aria-hidden="true" size={16} />
+            </button>
+            <button
+              className="workspace-button workspace-button--secondary"
+              onClick={() => onNavigate({ kind: "ai_employees" })}
+              type="button"
+            >
+              Create AI employee
+            </button>
+          </div>
         </div>
         <div
           className="welcome-panel__progress"
-          aria-label="Channel setup progress"
+          aria-label="Service connection readiness"
           role="group"
         >
           <div className="welcome-panel__progress-ring">
-            <strong>{setupCount}</strong>
-            <span>of 5</span>
+            <strong>0</strong>
+            <span>of 4</span>
           </div>
-          <p>setup guides started</p>
-          <small>Live connections are not enabled in this prototype.</small>
+          <p>live channels connected</p>
+          <small>
+            {readiness
+              ? `${readiness.customers_count} customers · ${readiness.ai_employees_count} AI employees · ${readiness.knowledge_sources_count} knowledge sources`
+              : "Authentication OTPs remain isolated from customer messaging."}
+          </small>
         </div>
       </section>
 
       <section aria-label="Workspace shortcuts" className="workspace-shortcuts">
         <div className="workspace-section-heading">
           <div>
-            <p className="workspace-eyebrow">QUICK ACTIONS</p>
-            <h2>Shortcuts to important actions</h2>
+            <p className="workspace-eyebrow">DIRECT ENTRY POINTS</p>
+            <h2>Start with any product</h2>
           </div>
         </div>
         <div className="shortcut-grid">
           <ShortcutCard
-            color="pink"
-            description="Bring your customer list into one workspace."
-            icon={Users}
-            label="Import contacts"
-            onClick={() => onNavigate({ kind: "utility", page: "people" })}
-            action="Open People"
+            color="green"
+            description="Configure WhatsApp Business numbers and messaging."
+            icon={MessageCircle}
+            label="Send WhatsApp message"
+            onClick={() => onNavigate({ kind: "product", product: "whatsapp" })}
+            action="Open WhatsApp"
           />
           <ShortcutCard
-            color="mint"
-            description="Give teammates a place to work together."
+            color="coral"
+            description="Manage SMS sender IDs for OTP, transactional, or API traffic."
+            icon={Smartphone}
+            label="Send SMS"
+            onClick={() => onNavigate({ kind: "product", product: "sms" })}
+            action="Open SMS"
+          />
+          <ShortcutCard
+            color="blue"
+            description="Configure sending domains and email communications."
+            icon={Mail}
+            label="Send email"
+            onClick={() => onNavigate({ kind: "product", product: "email" })}
+            action="Open Email"
+          />
+          <ShortcutCard
+            color="amber"
+            description="Manage business phone numbers and calling workflows."
+            icon={PhoneCall}
+            label="Manage business calls"
+            onClick={() => onNavigate({ kind: "product", product: "telephony" })}
+            action="Open Cloud Telephony"
+          />
+          <ShortcutCard
+            color="violet"
+            description="Build and configure AI assistants using shared channels."
+            icon={Bot}
+            label="Create AI employee"
+            onClick={() => onNavigate({ kind: "ai_employees" })}
+            action="Open AI Employees"
+          />
+          <ShortcutCard
+            color="pink"
+            description="Manage centralized customer contacts and leads."
             icon={Users}
-            label="Invite your team"
-            onClick={() => onNavigate({ kind: "utility", page: "people" })}
-            action="View team tools"
+            label="Add customers"
+            onClick={() => onNavigate({ kind: "customers" })}
+            action="Open Customers"
           />
           <ShortcutCard
             color="peach"
-            description="Compare plans and understand what is included."
-            icon={CreditCard}
-            label="Pricing"
-            onClick={() => onNavigate({ kind: "utility", page: "pricing" })}
-            action="View pricing"
+            description="Plan omnichannel broadcasts (provider setup required)."
+            icon={Megaphone}
+            label="Create campaign"
+            onClick={() =>
+              onNavigate({ kind: "feature_unavailable", feature: "campaigns" })
+            }
+            action="Open Campaigns"
           />
         </div>
       </section>
@@ -439,57 +518,40 @@ function OverviewView({
       >
         <div className="workspace-section-heading">
           <div>
-            <p className="workspace-eyebrow">AVAILABLE SERVICES</p>
-            <h2 id="your-channels-heading">Your channels</h2>
+            <p className="workspace-eyebrow">SERVICE READINESS &amp; ACTIVITY</p>
+            <h2 id="your-channels-heading">Platform status</h2>
           </div>
-          <button
-            className="workspace-link-button"
-            onClick={() => onNavigate({ kind: "channels" })}
-            type="button"
-          >
-            See all channels <ArrowRight aria-hidden="true" size={15} />
-          </button>
         </div>
         <div className="channel-quick-grid">
-          {channelList.map((channel) => (
-            <ChannelQuickCard
-              channel={channel}
-              key={channel.id}
-              onClick={() => onOpenChannel(channel.id)}
-            />
-          ))}
+          {(["whatsapp", "sms", "email", "telephony"] as ChannelProductType[]).map(
+            (ctype) => {
+              const item = readiness?.products.find(
+                (p) => p.channel_type === ctype,
+              );
+              return (
+                <button
+                  key={ctype}
+                  type="button"
+                  className="shortcut-card"
+                  onClick={() => onNavigate({ kind: "product", product: ctype })}
+                >
+                  <span className="shortcut-card__body">
+                    <strong>{productLabels[ctype].name}</strong>
+                    <small>
+                      {item
+                        ? item.status_label
+                        : "Setup required (no live provider connected)"}
+                    </small>
+                    <span className="shortcut-card__action">
+                      {productLabels[ctype].action}{" "}
+                      <ArrowRight aria-hidden="true" size={14} />
+                    </span>
+                  </span>
+                </button>
+              );
+            },
+          )}
         </div>
-      </section>
-
-      <section aria-label="Getting started steps" className="getting-started">
-        <div className="getting-started__intro">
-          <p className="workspace-eyebrow">GETTING STARTED</p>
-          <h2>Three simple steps</h2>
-          <p>Start small and build your workspace as you go.</p>
-        </div>
-        <ol className="getting-started__list">
-          <li>
-            <span>1</span>
-            <div>
-              <strong>Choose a channel</strong>
-              <small>Pick the way your customers prefer to talk.</small>
-            </div>
-          </li>
-          <li>
-            <span>2</span>
-            <div>
-              <strong>Review the setup guide</strong>
-              <small>See the things you’ll need before connecting.</small>
-            </div>
-          </li>
-          <li>
-            <span>3</span>
-            <div>
-              <strong>Bring your team in</strong>
-              <small>Invite people when you’re ready to collaborate.</small>
-            </div>
-          </li>
-        </ol>
       </section>
     </div>
   );
@@ -526,33 +588,6 @@ function ShortcutCard({
   );
 }
 
-function ChannelQuickCard({
-  channel,
-  onClick,
-}: {
-  channel: Channel;
-  onClick: () => void;
-}) {
-  const Icon = channel.icon;
-
-  return (
-    <button className="channel-quick-card" onClick={onClick} type="button">
-      <span
-        className={`channel-icon channel-icon--${channel.color}`}
-        aria-hidden="true"
-      >
-        <Icon size={20} />
-      </span>
-      <span>{channel.name}</span>
-      <ChevronRight
-        aria-hidden="true"
-        className="channel-quick-card__arrow"
-        size={16}
-      />
-    </button>
-  );
-}
-
 function ChannelsView({
   startedChannels,
   onOpenChannel,
@@ -575,8 +610,8 @@ function ChannelsView({
         <p>
           <strong>Simple setup, one step at a time</strong>
           <span>
-            Browse a channel to see its use cases and setup checklist. These
-            guides are previews; no service is connected yet.
+            Manage AI agent configurations or browse setup guides for the other
+            channels. Live conversations and channel delivery are not connected.
           </span>
         </p>
       </div>
@@ -819,22 +854,22 @@ const gettingStartedSteps = [
       "Prepare messages that can be reviewed and approved for your use case.",
     details:
       "Templates help customers understand why you are contacting them. Template creation is not connected yet.",
-    action: "Open templates",
+    action: "Open Campaigns",
     view: {
-      kind: "broadcast",
-      page: "templates",
+      kind: "feature_unavailable",
+      feature: "campaigns",
     } satisfies WorkspaceView,
   },
   {
-    title: "Plan your first broadcast",
+    title: "Plan your first campaign",
     description:
       "Choose an audience and send useful updates to people who opted in.",
     details:
       "Always collect customer permission and follow the messaging policies for your region.",
-    action: "View broadcasts",
+    action: "View Campaigns",
     view: {
-      kind: "broadcast",
-      page: "broadcasts",
+      kind: "feature_unavailable",
+      feature: "campaigns",
     } satisfies WorkspaceView,
   },
 ];
@@ -1229,289 +1264,6 @@ function ToolsComplianceView({
   );
 }
 
-function BroadcastView({
-  page,
-  onNotify,
-}: {
-  page: BroadcastPage;
-  onNotify: (message: string) => void;
-}) {
-  const [search, setSearch] = useState("");
-  const [channelFilter, setChannelFilter] = useState("All channels");
-  const [statusFilter, setStatusFilter] = useState("Any status");
-
-  if (page === "templates") {
-    return (
-      <div className="workspace-page">
-        <PageIntro
-          eyebrow="BROADCAST"
-          title="Templates"
-          description="Reusable messages for a specific channel and customer use case."
-          action={
-            <button
-              className="workspace-button workspace-button--primary"
-              onClick={() =>
-                onNotify(
-                  "Template creation is not connected in this prototype.",
-                )
-              }
-              type="button"
-            >
-              Create template
-            </button>
-          }
-        />
-        <div className="template-info-card">
-          <span className="template-info-card__icon">
-            <MessageCircle aria-hidden="true" size={21} />
-          </span>
-          <div>
-            <strong>Broadcast templates</strong>
-            <p>Pre-saved messages organized by communication channel.</p>
-          </div>
-          <span className="workspace-count-pill">Preview</span>
-        </div>
-        <label className="workspace-search workspace-search--wide">
-          <Search aria-hidden="true" size={16} />
-          <input
-            aria-label="Search templates"
-            onChange={(event) => setSearch(event.target.value)}
-            placeholder="Search by template name"
-            value={search}
-          />
-        </label>
-        <div className="empty-panel empty-panel--large">
-          <span className="empty-panel__icon">
-            <FileText aria-hidden="true" size={22} />
-          </span>
-          <h2>{search ? "No matching templates" : "No templates yet"}</h2>
-          <p>
-            {search
-              ? "Try a different search term."
-              : "Create reusable messages for your channels when template tools are connected."}
-          </p>
-        </div>
-      </div>
-    );
-  }
-
-  function resetFilters() {
-    setSearch("");
-    setChannelFilter("All channels");
-    setStatusFilter("Any status");
-  }
-
-  return (
-    <div className="workspace-page">
-      <PageIntro
-        eyebrow="BROADCAST"
-        title="All broadcasts"
-        description="Plan and review messages sent to groups of opted-in customers."
-        action={
-          <button
-            className="workspace-button workspace-button--primary"
-            onClick={() =>
-              onNotify(
-                "Broadcast creation is not connected in this prototype. No messages were sent.",
-              )
-            }
-            type="button"
-          >
-            Create broadcast
-          </button>
-        }
-      />
-      <div className="broadcast-controls">
-        <label className="workspace-search">
-          <Search aria-hidden="true" size={16} />
-          <input
-            aria-label="Search broadcasts"
-            onChange={(event) => setSearch(event.target.value)}
-            placeholder="Search broadcasts"
-            value={search}
-          />
-        </label>
-        <div className="broadcast-controls__filters">
-          <Filter aria-hidden="true" size={15} />
-          <span>Filters</span>
-        </div>
-        <label>
-          <span>Channel</span>
-          <select
-            aria-label="Filter broadcasts by channel"
-            onChange={(event) => setChannelFilter(event.target.value)}
-            value={channelFilter}
-          >
-            <option>All channels</option>
-            {channelList.map((channel) => (
-              <option key={channel.id}>{channel.name}</option>
-            ))}
-          </select>
-        </label>
-        <label>
-          <span>Status</span>
-          <select
-            aria-label="Filter broadcasts by status"
-            onChange={(event) => setStatusFilter(event.target.value)}
-            value={statusFilter}
-          >
-            <option>Any status</option>
-            <option>Draft</option>
-            <option>Scheduled</option>
-            <option>Sent</option>
-          </select>
-        </label>
-        <button
-          className="workspace-link-button broadcast-reset"
-          onClick={resetFilters}
-          type="button"
-        >
-          <RotateCcw aria-hidden="true" size={14} />
-          Clear filters
-        </button>
-      </div>
-      <div className="workspace-table-wrap">
-        <table className="workspace-table">
-          <thead>
-            <tr>
-              <th scope="col">Broadcast</th>
-              <th scope="col">Channel</th>
-              <th scope="col">Status</th>
-              <th scope="col">Recipients</th>
-              <th scope="col">Scheduled</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr>
-              <td colSpan={5}>
-                <div className="table-empty">
-                  <span className="empty-panel__icon">
-                    <Megaphone aria-hidden="true" size={22} />
-                  </span>
-                  <h3>
-                    {search ||
-                    channelFilter !== "All channels" ||
-                    statusFilter !== "Any status"
-                      ? "No broadcasts match these filters"
-                      : "No broadcasts yet"}
-                  </h3>
-                  <p>
-                    Create a broadcast when your channels and opted-in audience
-                    are ready.
-                  </p>
-                  {(search ||
-                    channelFilter !== "All channels" ||
-                    statusFilter !== "Any status") && (
-                    <button
-                      className="workspace-link-button"
-                      onClick={resetFilters}
-                      type="button"
-                    >
-                      Reset filters
-                    </button>
-                  )}
-                </div>
-              </td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
-      <p className="table-count">Showing 0 broadcasts</p>
-    </div>
-  );
-}
-
-function AnalysisView({ page }: { page: AnalysisPage }) {
-  const titles: Record<AnalysisPage, string> = {
-    dashboard: "Analysis dashboard",
-    reports: "Reports",
-    logs: "Logs",
-    export: "Export",
-  };
-  const descriptions: Record<AnalysisPage, string> = {
-    dashboard: "Understand how your channels are performing at a glance.",
-    reports: "Review and share saved performance reports.",
-    logs: "See important events from your communication workspace.",
-    export: "Download your workspace data when it becomes available.",
-  };
-
-  if (page === "dashboard") {
-    return (
-      <div className="workspace-page">
-        <PageIntro
-          eyebrow="ANALYSIS"
-          title={titles[page]}
-          description={descriptions[page]}
-          action={<span className="workspace-count-pill">All channels</span>}
-        />
-        <div className="analytics-cards">
-          {[
-            ["Messages sent", "Connect a channel to see activity"],
-            ["Delivery rate", "Delivery insights will appear here"],
-            ["Customer replies", "Reply trends will appear here"],
-          ].map(([label, hint]) => (
-            <article className="analytics-card" key={label}>
-              <span>{label}</span>
-              <strong>—</strong>
-              <small>{hint}</small>
-            </article>
-          ))}
-        </div>
-        <div className="empty-panel">
-          <span className="empty-panel__icon">
-            <BarChart3 aria-hidden="true" size={23} />
-          </span>
-          <h2>Your channel activity will show up here</h2>
-          <p>
-            Once a channel is connected, this page will help you understand
-            delivery, conversations, and customer responses.
-          </p>
-        </div>
-      </div>
-    );
-  }
-
-  const emptyDetails: Record<
-    Exclude<AnalysisPage, "dashboard">,
-    { icon: LucideIcon; title: string; body: string }
-  > = {
-    reports: {
-      icon: FileText,
-      title: "Your reports will be here",
-      body: "Connect a channel and create a report when you’re ready to review performance.",
-    },
-    logs: {
-      icon: Search,
-      title: "No activity to show yet",
-      body: "Important channel and workspace events will appear here.",
-    },
-    export: {
-      icon: Download,
-      title: "Your data is not ready to export",
-      body: "After your workspace has activity, you’ll be able to download a report here.",
-    },
-  };
-  const empty = emptyDetails[page];
-  const EmptyIcon = empty.icon;
-
-  return (
-    <div className="workspace-page">
-      <PageIntro
-        eyebrow="ANALYSIS"
-        title={titles[page]}
-        description={descriptions[page]}
-      />
-      <div className="empty-panel empty-panel--large">
-        <span className="empty-panel__icon">
-          <EmptyIcon aria-hidden="true" size={23} />
-        </span>
-        <h2>{empty.title}</h2>
-        <p>{empty.body}</p>
-      </div>
-    </div>
-  );
-}
-
 function UtilityView({
   page,
   onNavigate,
@@ -1570,60 +1322,6 @@ function UtilityView({
               this preview.
             </span>
           </p>
-        </div>
-      </div>
-    );
-  }
-
-  if (page === "people") {
-    return (
-      <div className="workspace-page">
-        <PageIntro
-          eyebrow="YOUR TEAM AND CONTACTS"
-          title="People"
-          description="Keep your teammates and customer contacts organized."
-          action={
-            <button
-              className="workspace-button workspace-button--primary"
-              onClick={() =>
-                onNotify(
-                  "Inviting teammates is not connected in this prototype.",
-                )
-              }
-              type="button"
-            >
-              <Users aria-hidden="true" size={16} /> Invite a teammate
-            </button>
-          }
-        />
-        <div className="people-overview">
-          <UtilityCard
-            icon={Users}
-            title="Team members"
-            description="There are no teammates in this sample workspace yet."
-            action="Invite people"
-            onClick={() =>
-              onNotify("Inviting teammates is not connected in this prototype.")
-            }
-          />
-          <UtilityCard
-            icon={FileText}
-            title="Customer contacts"
-            description="Import a contact list when your messaging channels are ready."
-            action="Import contacts"
-            onClick={() =>
-              onNotify(
-                "Contact imports will be available when the backend is connected.",
-              )
-            }
-          />
-        </div>
-        <div className="empty-panel empty-panel--compact">
-          <span className="empty-panel__icon">
-            <Users aria-hidden="true" size={22} />
-          </span>
-          <h2>Your people will appear here</h2>
-          <p>Contacts and teammates are not connected in this preview.</p>
         </div>
       </div>
     );
@@ -1744,44 +1442,82 @@ function UtilityCard({
   );
 }
 
+function UnavailableFeatureView({
+  feature,
+  onBack,
+}: {
+  feature: UnavailableFeature;
+  onBack: () => void;
+}) {
+  const info = unavailableFeatureDetails[feature];
+  return (
+    <div className="workspace-page">
+      <PageIntro
+        eyebrow={info.eyebrow}
+        title={info.title}
+        description={info.description}
+      />
+      <div className="empty-panel">
+        <span className="empty-panel__icon">
+          <ShieldCheck aria-hidden="true" size={24} />
+        </span>
+        <h2>Not yet connected</h2>
+        <p>{info.detail}</p>
+        <button
+          className="workspace-button workspace-button--secondary"
+          onClick={onBack}
+          type="button"
+        >
+          Back to Overview
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function TeamPermissionsView({
+  workspaceName,
+  role,
+  onManageWorkspaces,
+}: {
+  workspaceName: string;
+  role: string;
+  onManageWorkspaces: () => void;
+}) {
+  return (
+    <div className="workspace-page">
+      <PageIntro
+        eyebrow="SETTINGS"
+        title="Team & Permissions"
+        description={`Manage access and roles for ${workspaceName}.`}
+        action={
+          <button
+            className="workspace-button workspace-button--secondary"
+            onClick={onManageWorkspaces}
+            type="button"
+          >
+            Manage workspaces
+          </button>
+        }
+      />
+      <div className="empty-panel">
+        <span className="empty-panel__icon">
+          <Users aria-hidden="true" size={24} />
+        </span>
+        <h2>Your current role: {role}</h2>
+        <p>
+          Owners and administrators can create AI Employees and manage Customers.
+          Team invitations and custom role management are not connected yet.
+        </p>
+      </div>
+    </div>
+  );
+}
+
 export function PrototypeDashboard() {
-  const dispatch = useAppDispatch();
   const user = useAppSelector((state) => state.auth.user);
   const authError = useAppSelector((state) => state.auth.error);
-  const [view, setView] = useState<WorkspaceView>({ kind: "overview" });
-  const [channelsExpanded, setChannelsExpanded] = useState(true);
-  const [broadcastExpanded, setBroadcastExpanded] = useState(true);
-  const [analysisExpanded, setAnalysisExpanded] = useState(true);
-  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
-  const [selectedUseCase, setSelectedUseCase] = useState("support");
-  const [startedChannels, setStartedChannels] = useState<ChannelId[]>([]);
-  const [notice, setNotice] = useState<string | null>(null);
-
-  function navigate(nextView: WorkspaceView) {
-    setView(nextView);
-    setMobileMenuOpen(false);
-    setNotice(null);
-  }
-
-  function openChannel(id: ChannelId) {
-    setSelectedUseCase(channelById[id].useCases[0]?.id ?? "support");
-    navigate({ kind: "channel", id, stage: "purpose" });
-  }
-
-  function startChannelSetup(id: ChannelId) {
-    setStartedChannels((current) =>
-      current.includes(id) ? current : [...current, id],
-    );
-    setView({ kind: "channels" });
-    setMobileMenuOpen(false);
-    setNotice(
-      `${channelById[id].name} setup guide added. No provider has been connected.`,
-    );
-  }
-
-  function notify(message: string) {
-    setNotice(message);
-  }
+  const token = useAppSelector((state) => state.auth.accessToken);
 
   if (!user || user.onboardingStatus !== "completed") {
     const onboardingPending =
@@ -1822,28 +1558,113 @@ export function PrototypeDashboard() {
     );
   }
 
+  return <DashboardShell key={user.id} user={user} token={token} />;
+}
+
+function DashboardShell({ user, token }: { user: AuthUser; token: string | null }) {
+  const dispatch = useAppDispatch();
+  const manager = useWorkspaces(token);
+  const [agentDirty, setAgentDirty] = useState(false);
+  const [agentBusy, setAgentBusy] = useState(false);
+  const [view, setView] = useState<WorkspaceView>({ kind: "overview" });
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [selectedUseCase, setSelectedUseCase] = useState("support");
+  const [previewChannels, setPreviewChannels] = useState<{
+    workspaceId: string | null;
+    channels: ChannelId[];
+  }>({ workspaceId: null, channels: [] });
+  const startedChannels = previewChannels.workspaceId === manager.workspace?.id
+    ? previewChannels.channels : [];
+  const [notice, setNotice] = useState<string | null>(null);
+
+  function canLeaveAgent() {
+    if (agentBusy) return false;
+    return !agentDirty || window.confirm(view.kind === "customers" ? "Discard unsaved customer changes?" : "Discard unsaved AI employee changes?");
+  }
+
+  function navigate(nextView: WorkspaceView) {
+    if (manager.busy || !canLeaveAgent()) return;
+    setAgentDirty(false);
+    setView(nextView);
+    setMobileMenuOpen(false);
+    setNotice(null);
+  }
+
+  function switchWorkspace(id: string) {
+    if (id === manager.workspace?.id || manager.busy || !canLeaveAgent()) return;
+    if (!manager.select(id)) return;
+    setAgentDirty(false);
+    setPreviewChannels({ workspaceId: id, channels: [] });
+    setSelectedUseCase("support");
+    setNotice(null);
+    setMobileMenuOpen(false);
+    if (view.kind === "workspaces") setView({ kind: "overview" });
+  }
+
+  function workspaceCreated() {
+    setPreviewChannels({ workspaceId: null, channels: [] });
+    setSelectedUseCase("support");
+    setAgentDirty(false);
+    setView({ kind: "overview" });
+    setNotice("Workspace created.");
+  }
+
+  function openChannel(id: ChannelId) {
+    setSelectedUseCase(channelById[id].useCases[0]?.id ?? "support");
+    navigate({ kind: "channel", id, stage: "purpose" });
+  }
+
+  function startChannelSetup(id: ChannelId) {
+    if (!manager.workspace) return;
+    setPreviewChannels({
+      workspaceId: manager.workspace.id,
+      channels: startedChannels.includes(id) ? startedChannels : [...startedChannels, id],
+    });
+    setView({ kind: "channels" });
+    setMobileMenuOpen(false);
+    setNotice(
+      `${channelById[id].name} setup guide added. No provider has been connected.`,
+    );
+  }
+
+  function notify(message: string) {
+    setNotice(message);
+  }
+
+  const workspace = manager.workspace;
+  const workspacePage = view.kind === "workspaces" || (!workspace && view.kind !== "account");
+  const peopleOpen = !workspacePage && view.kind === "customers";
+  const agentStudioOpen = !workspacePage && view.kind === "ai_employees";
+
   const viewTitle =
-    view.kind === "overview"
+    (view.kind === "workspaces" || workspacePage) ? "Workspaces" : view.kind === "overview"
       ? "Overview"
-      : view.kind === "channels"
-        ? "Channels"
-        : view.kind === "channel"
-          ? channelById[view.id].name
-          : view.kind === "numbers"
-            ? {
-                numbers: "Numbers",
-                requests: "My requests",
-                compliance: "Tools and Compliance",
-              }[view.page]
-            : view.kind === "broadcast"
-              ? view.page === "broadcasts"
-                ? "Broadcasts"
-                : "Templates"
-              : view.kind === "analysis"
-                ? `Analysis / ${analysisItems.find((item) => item.id === view.page)?.label ?? "Dashboard"}`
-                : view.kind === "account"
-                  ? "Account & Security"
-                  : utilityTitles[view.page];
+      : view.kind === "product"
+        ? {
+            whatsapp: "WhatsApp",
+            sms: "SMS",
+            email: "Email",
+            telephony: "Cloud Telephony",
+          }[view.product]
+        : view.kind === "ai_employees"
+          ? "AI Employees"
+          : view.kind === "customers"
+            ? "Customers"
+            : view.kind === "knowledge"
+              ? "Knowledge Base"
+              : view.kind === "channels"
+                ? "Channels"
+                : view.kind === "channel"
+                  ? channelById[view.id].name
+                  : view.kind === "numbers"
+                    ? "Phone Numbers"
+                    : view.kind === "team"
+                      ? "Team & Permissions"
+                      : view.kind === "feature_unavailable"
+                        ? unavailableFeatureDetails[view.feature].title
+                        : view.kind === "account"
+                          ? "Account & Security"
+                          : utilityTitles[view.page];
 
   return (
     <main className="workspace-app">
@@ -1884,8 +1705,15 @@ export function PrototypeDashboard() {
           </button>
         </div>
 
+        <WorkspaceSwitcher
+          manager={manager}
+          tokenAvailable={!!token}
+          disabled={agentBusy}
+          onSelect={switchWorkspace}
+          onManage={() => navigate({ kind: "workspaces" })}
+        />
+
         <nav aria-label="Workspace navigation" className="workspace-nav">
-          <p className="workspace-nav__label">WORKSPACE</p>
           <NavigationButton
             active={view.kind === "overview"}
             onClick={() => navigate({ kind: "overview" })}
@@ -1894,144 +1722,125 @@ export function PrototypeDashboard() {
             <span>Overview</span>
           </NavigationButton>
 
-          <button
-            aria-expanded={channelsExpanded}
-            className="workspace-nav__group"
-            onClick={() => setChannelsExpanded((expanded) => !expanded)}
-            type="button"
-          >
-            <MessageCircle aria-hidden="true" size={17} />
-            <span>Channels and Numbers</span>
-            <ChevronDown
-              aria-hidden="true"
-              className={channelsExpanded ? "" : "is-collapsed"}
-              size={15}
-            />
-          </button>
-          {channelsExpanded && (
-            <div className="workspace-nav__children">
-              <NavigationButton
-                active={view.kind === "channels" || view.kind === "channel"}
-                onClick={() => navigate({ kind: "channels" })}
-              >
-                <span>Channels</span>
-              </NavigationButton>
-              <NavigationButton
-                active={view.kind === "numbers" && view.page === "numbers"}
-                onClick={() => navigate({ kind: "numbers", page: "numbers" })}
-              >
-                <span>Numbers</span>
-              </NavigationButton>
-              <NavigationButton
-                active={view.kind === "numbers" && view.page === "compliance"}
-                onClick={() =>
-                  navigate({ kind: "numbers", page: "compliance" })
-                }
-              >
-                <span>Tools and Compliance</span>
-              </NavigationButton>
-              <NavigationButton
-                active={view.kind === "numbers" && view.page === "requests"}
-                onClick={() => navigate({ kind: "numbers", page: "requests" })}
-              >
-                <span>My requests</span>
-              </NavigationButton>
-            </div>
-          )}
-
-          <button
-            aria-expanded={broadcastExpanded}
-            className="workspace-nav__group"
-            onClick={() => setBroadcastExpanded((expanded) => !expanded)}
-            type="button"
-          >
-            <Megaphone aria-hidden="true" size={17} />
-            <span>Broadcast</span>
-            <ChevronDown
-              aria-hidden="true"
-              className={broadcastExpanded ? "" : "is-collapsed"}
-              size={15}
-            />
-          </button>
-          {broadcastExpanded && (
-            <div className="workspace-nav__children">
-              <NavigationButton
-                active={view.kind === "broadcast" && view.page === "broadcasts"}
-                onClick={() =>
-                  navigate({ kind: "broadcast", page: "broadcasts" })
-                }
-              >
-                <span>Broadcasts</span>
-              </NavigationButton>
-              <NavigationButton
-                active={view.kind === "broadcast" && view.page === "templates"}
-                onClick={() =>
-                  navigate({ kind: "broadcast", page: "templates" })
-                }
-              >
-                <span>Templates</span>
-              </NavigationButton>
-            </div>
-          )}
-
-          <button
-            aria-expanded={analysisExpanded}
-            className="workspace-nav__group"
-            onClick={() => setAnalysisExpanded((expanded) => !expanded)}
-            type="button"
-          >
-            <BarChart3 aria-hidden="true" size={17} />
-            <span>Analysis</span>
-            <ChevronDown
-              aria-hidden="true"
-              className={analysisExpanded ? "" : "is-collapsed"}
-              size={15}
-            />
-          </button>
-          {analysisExpanded && (
-            <div className="workspace-nav__children">
-              {analysisItems.map((item) => (
-                <NavigationButton
-                  active={view.kind === "analysis" && view.page === item.id}
-                  key={item.id}
-                  onClick={() => navigate({ kind: "analysis", page: item.id })}
-                >
-                  <span>{item.label}</span>
-                </NavigationButton>
-              ))}
-            </div>
-          )}
-
           <p className="workspace-nav__label workspace-nav__label--spaced">
-            TOOLS
+            COMMUNICATION
           </p>
           <NavigationButton
-            active={view.kind === "utility" && view.page === "guide"}
-            onClick={() => navigate({ kind: "utility", page: "guide" })}
+            active={view.kind === "product" && view.product === "whatsapp"}
+            onClick={() => navigate({ kind: "product", product: "whatsapp" })}
+          >
+            <MessageCircle aria-hidden="true" size={17} />
+            <span>WhatsApp</span>
+          </NavigationButton>
+          <NavigationButton
+            active={view.kind === "product" && view.product === "sms"}
+            onClick={() => navigate({ kind: "product", product: "sms" })}
+          >
+            <Smartphone aria-hidden="true" size={17} />
+            <span>SMS</span>
+          </NavigationButton>
+          <NavigationButton
+            active={view.kind === "product" && view.product === "email"}
+            onClick={() => navigate({ kind: "product", product: "email" })}
+          >
+            <Mail aria-hidden="true" size={17} />
+            <span>Email</span>
+          </NavigationButton>
+          <NavigationButton
+            active={view.kind === "product" && view.product === "telephony"}
+            onClick={() => navigate({ kind: "product", product: "telephony" })}
+          >
+            <PhoneCall aria-hidden="true" size={17} />
+            <span>Cloud Telephony</span>
+          </NavigationButton>
+          <NavigationButton
+            active={view.kind === "feature_unavailable" && view.feature === "conversations"}
+            onClick={() => navigate({ kind: "feature_unavailable", feature: "conversations" })}
+          >
+            <MessageCircle aria-hidden="true" size={17} />
+            <span>Conversations</span>
+          </NavigationButton>
+
+          <p className="workspace-nav__label workspace-nav__label--spaced">
+            AI &amp; AUTOMATION
+          </p>
+          <NavigationButton
+            active={view.kind === "ai_employees"}
+            onClick={() => navigate({ kind: "ai_employees" })}
+          >
+            <Bot aria-hidden="true" size={17} />
+            <span>AI Employees</span>
+          </NavigationButton>
+          <NavigationButton
+            active={view.kind === "feature_unavailable" && view.feature === "automations"}
+            onClick={() => navigate({ kind: "feature_unavailable", feature: "automations" })}
+          >
+            <Workflow aria-hidden="true" size={17} />
+            <span>Automations</span>
+          </NavigationButton>
+          <NavigationButton
+            active={view.kind === "knowledge"}
+            onClick={() => navigate({ kind: "knowledge" })}
           >
             <BookOpen aria-hidden="true" size={17} />
-            <span>Guide</span>
+            <span>Knowledge Base</span>
+          </NavigationButton>
+
+          <p className="workspace-nav__label workspace-nav__label--spaced">
+            BUSINESS MANAGEMENT
+          </p>
+          <NavigationButton
+            active={view.kind === "customers"}
+            onClick={() => navigate({ kind: "customers" })}
+          >
+            <Users aria-hidden="true" size={17} />
+            <span>Customers</span>
+          </NavigationButton>
+          <NavigationButton
+            active={view.kind === "feature_unavailable" && view.feature === "campaigns"}
+            onClick={() => navigate({ kind: "feature_unavailable", feature: "campaigns" })}
+          >
+            <Megaphone aria-hidden="true" size={17} />
+            <span>Campaigns</span>
+          </NavigationButton>
+          <NavigationButton
+            active={view.kind === "feature_unavailable" && view.feature === "templates"}
+            onClick={() => navigate({ kind: "feature_unavailable", feature: "templates" })}
+          >
+            <FileText aria-hidden="true" size={17} />
+            <span>Templates</span>
+          </NavigationButton>
+          <NavigationButton
+            active={view.kind === "feature_unavailable" && view.feature === "reports"}
+            onClick={() => navigate({ kind: "feature_unavailable", feature: "reports" })}
+          >
+            <BarChart3 aria-hidden="true" size={17} />
+            <span>Reports</span>
+          </NavigationButton>
+
+          <p className="workspace-nav__label workspace-nav__label--spaced">
+            ADMINISTRATION
+          </p>
+          <NavigationButton
+            active={view.kind === "team"}
+            onClick={() => navigate({ kind: "team" })}
+          >
+            <Users aria-hidden="true" size={17} />
+            <span>Team &amp; Permissions</span>
           </NavigationButton>
           <NavigationButton
             active={view.kind === "utility" && view.page === "developer"}
             onClick={() => navigate({ kind: "utility", page: "developer" })}
           >
             <Code2 aria-hidden="true" size={17} />
-            <span>Developer tools</span>
+            <span>Developer APIs</span>
           </NavigationButton>
           <NavigationButton
-            active={view.kind === "utility" && view.page === "people"}
-            onClick={() => navigate({ kind: "utility", page: "people" })}
+            active={view.kind === "utility" && view.page === "pricing"}
+            onClick={() => navigate({ kind: "utility", page: "pricing" })}
           >
-            <Users aria-hidden="true" size={17} />
-            <span>People</span>
-          </NavigationButton>
-          <NavigationButton
-            active={view.kind === "utility" && view.page === "content"}
-            onClick={() => navigate({ kind: "utility", page: "content" })}
-          >
-            <FileText aria-hidden="true" size={17} />
-            <span>Content</span>
+            <CreditCard aria-hidden="true" size={17} />
+            <span>Billing &amp; Usage</span>
           </NavigationButton>
           <NavigationButton
             active={view.kind === "account"}
@@ -2048,8 +1857,8 @@ export function PrototypeDashboard() {
               <ShieldCheck aria-hidden="true" size={17} />
             </span>
             <div>
-              <strong>Preview workspace</strong>
-              <small>No live services connected</small>
+              <strong>{agentStudioOpen ? "Configuration management" : peopleOpen ? "Customer management" : "Service previews"}</strong>
+              <small>{agentStudioOpen ? "AI runtime not connected" : "Live channels not connected"}</small>
             </div>
           </div>
           <div className="workspace-profile">
@@ -2064,6 +1873,7 @@ export function PrototypeDashboard() {
               aria-label="Sign out"
               className="workspace-signout"
               onClick={async () => {
+                if (!canLeaveAgent()) return;
                 const result = await dispatch(signOut());
                 if (signOut.rejected.match(result)) {
                   notify(result.payload ?? "Could not sign out securely.");
@@ -2089,7 +1899,7 @@ export function PrototypeDashboard() {
               <Menu aria-hidden="true" size={20} />
             </button>
             <div aria-label="Breadcrumb" className="workspace-breadcrumb">
-              <span>Workspace</span>
+              <span>{workspace?.name ?? "Workspace"}</span>
               <ChevronRight aria-hidden="true" size={14} />
               <strong>{viewTitle}</strong>
             </div>
@@ -2097,7 +1907,7 @@ export function PrototypeDashboard() {
           <div className="workspace-topbar__actions">
             <span className="workspace-topbar__preview">
               <span />
-              Preview mode
+              {agentStudioOpen ? "AI Employees" : peopleOpen ? "Customers" : "Workspace"}
             </span>
             <button
               className="workspace-help-button"
@@ -2125,59 +1935,102 @@ export function PrototypeDashboard() {
             </div>
           )}
 
-          {view.kind === "overview" && (
-            <OverviewView
-              onNavigate={navigate}
-              onOpenChannel={openChannel}
-              setupCount={startedChannels.length}
+          {workspacePage ? (
+            <WorkspacesPage
+              manager={manager}
+              tokenAvailable={!!token}
+              disabled={agentBusy}
+              onSelect={switchWorkspace}
+              onCreated={workspaceCreated}
             />
-          )}
-          {view.kind === "channels" && (
-            <ChannelsView
-              onOpenChannel={openChannel}
-              startedChannels={startedChannels}
-            />
-          )}
-          {view.kind === "channel" && (
-            <ChannelSetupView
-              channel={channelById[view.id]}
-              onBack={() =>
-                view.stage === "setup"
-                  ? setView({ ...view, stage: "purpose" })
-                  : navigate({ kind: "channels" })
-              }
-              onNext={() => setView({ ...view, stage: "setup" })}
-              onSelectUseCase={setSelectedUseCase}
-              onStartSetup={() => startChannelSetup(view.id)}
-              selectedUseCase={selectedUseCase}
-              stage={view.stage}
-              started={startedChannels.includes(view.id)}
-            />
-          )}
-          {view.kind === "numbers" && view.page === "compliance" && (
-            <ToolsComplianceView onNotify={notify} />
-          )}
-          {view.kind === "numbers" &&
-            (view.page === "numbers" || view.page === "requests") && (
-              <NumbersView
-                onNavigate={navigate}
-                onNotify={notify}
-                page={view.page}
-              />
-            )}
-          {view.kind === "broadcast" && (
-            <BroadcastView onNotify={notify} page={view.page} />
-          )}
-          {view.kind === "analysis" && <AnalysisView page={view.page} />}
-          {view.kind === "utility" && (
-            <UtilityView
-              onNavigate={navigate}
-              onNotify={notify}
-              page={view.page}
-            />
-          )}
-          {view.kind === "account" && (
-            <AccountSecurityPanel onNotify={notify} />
+          ) : (
+            <Fragment key={workspace?.id ?? "account"}>
+              {view.kind === "overview" && workspace && (
+                <OverviewView
+                  workspaceId={workspace.id}
+                  token={token}
+                  onNavigate={navigate}
+                />
+              )}
+              {view.kind === "product" && workspace && token && (
+                <ChannelProductWorkspace
+                  product={view.product}
+                  workspace={workspace}
+                  token={token}
+                />
+              )}
+              {view.kind === "channels" && (
+                <ChannelsView
+                  onOpenChannel={openChannel}
+                  startedChannels={startedChannels}
+                />
+              )}
+              {view.kind === "ai_employees" && workspace && token && (
+                <AgentWorkspace
+                  workspace={workspace}
+                  token={token}
+                  parentBusy={manager.busy}
+                  onDirty={setAgentDirty}
+                  onBusy={setAgentBusy}
+                />
+              )}
+              {view.kind === "knowledge" && workspace && token && (
+                <KnowledgeWorkspace workspace={workspace} token={token} />
+              )}
+              {view.kind === "channel" && (
+                <ChannelSetupView
+                  channel={channelById[view.id]}
+                  onBack={() =>
+                    view.stage === "setup"
+                      ? setView({ ...view, stage: "purpose" })
+                      : navigate({ kind: "channels" })
+                  }
+                  onNext={() => setView({ ...view, stage: "setup" })}
+                  onSelectUseCase={setSelectedUseCase}
+                  onStartSetup={() => startChannelSetup(view.id)}
+                  selectedUseCase={selectedUseCase}
+                  stage={view.stage}
+                  started={startedChannels.includes(view.id)}
+                />
+              )}
+              {view.kind === "numbers" && view.page === "compliance" && (
+                <ToolsComplianceView onNotify={notify} />
+              )}
+              {view.kind === "numbers" &&
+                (view.page === "numbers" || view.page === "requests") && (
+                  <NumbersView
+                    onNavigate={navigate}
+                    onNotify={notify}
+                    page={view.page}
+                  />
+                )}
+              {view.kind === "team" && workspace && (
+                <TeamPermissionsView
+                  workspaceName={workspace.name}
+                  role={workspace.role}
+                  onManageWorkspaces={() => navigate({ kind: "workspaces" })}
+                />
+              )}
+              {view.kind === "feature_unavailable" && (
+                <UnavailableFeatureView
+                  feature={view.feature}
+                  onBack={() => navigate({ kind: "overview" })}
+                />
+              )}
+              {peopleOpen && workspace && token && (
+                <PeopleWorkspace workspace={workspace} token={token} parentBusy={manager.busy} onDirty={setAgentDirty} onBusy={setAgentBusy} />
+              )}
+              {view.kind === "utility" && (
+                <UtilityView
+                  onNavigate={navigate}
+                  onNotify={notify}
+                  page={view.page}
+                />
+              )}
+              {view.kind === "account" && (
+                <AccountSecurityPanel onNotify={notify} />
+              )}
+            </Fragment>
           )}
         </div>
       </section>
